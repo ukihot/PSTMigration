@@ -161,8 +161,25 @@ def test_mismatch_names_which_fingerprint_fields_differ_without_subject_value():
     fp = lambda subj, att: f"{subj}|2020-01-01T00:00:00+00:00|2020-01-01T00:00:00+00:00|IPM.Note|{att}"  # noqa: E731
     out = chunks.mismatches([row("受信", "X", fp("秘密|件名", "0"))], [row("受信", "X", fp("秘密|件名", "1"))], set())
     assert out[0] == "差分 受信 key=X: 添付 0→1" and "秘密" not in " ".join(out)
-    out = chunks.mismatches([row("受信", "X", fp("a", "0"))], [row("受信", "X", fp("b", "0"))], set())
-    assert out[0] == "差分 受信 key=X: 件名"
+    out = chunks.mismatches([row("受信", "X", fp("a", "0"))], [row("受信", "X", fp("b", "1"))], set())
+    assert out[0] == "差分 受信 key=X: 件名, 添付 0→1"
+
+
+def test_subject_only_difference_is_the_same_mail_unless_hash_is_needed():
+    """CopyMessages で件名の表現だけ変わるメール（TYCO250・TYCO242B・TYCO166 で再発）。§19"""
+    fp = lambda subj, t="2020-01-01T00:00:00+00:00": f"{subj}|{t}|{t}|IPM.Note|0"  # noqa: E731
+    assert chunks.mismatches([row("受信", "X", fp("a"))], [row("受信", "X", fp("b"))], set()) == []
+    # 件名以外も違う・フォルダーが違う・SearchKey が違うものは別のメール
+    assert chunks.mismatches([row("受信", "X", fp("a"))], [row("受信", "X", fp("b", "2021-01-01"))], set())
+    assert chunks.mismatches([row("受信", "X", fp("a"))], [row("送信", "X", fp("b"))], set())
+    assert chunks.mismatches([row("受信", "X", fp("a"))], [row("受信", "Y", fp("b"))], set())
+    # 同じ SearchKey＋指紋が複数ある組（本文ハッシュで区別する組）には適用しない
+    exp = [row("受信", "X", fp("a"), "c1"), row("受信", "X", fp("a"), "c2")]
+    need = chunks.hash_needed(exp)
+    assert chunks.mismatches(exp, [row("受信", "X", fp("a"), "c1"), row("受信", "X", fp("b"))], need)
+    # 1通だけ件名が変わり、もう1通は欠落 → 欠落は残る
+    two = [row("受信", "X", fp("a")), row("受信", "X", fp("a"))]
+    assert chunks.mismatches(two, [row("受信", "X", fp("b"))], chunks.hash_needed(two))
 
 
 def test_missing_required_hash_fails():

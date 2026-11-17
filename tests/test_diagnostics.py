@@ -118,3 +118,30 @@ def test_orphan_work_folders_of_completed_or_unknown_psts_are_removed(tmp_path):
     pipeline.purge_orphan_work(tmp_path, psts)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["contacts", "failed"]
     pipeline.purge_orphan_work(tmp_path / "none", psts)  # 作業フォルダーがまだ無い
+
+
+def test_readers_do_not_block_sealed_artifact_but_writers_do(tmp_path):
+    """封印済みの成果物は、読むだけのプロセス（Windows Search 等）がいてもハッシュ・転送できる（§19）。"""
+    f = tmp_path / "a.pst"
+    f.write_bytes(b"x")
+    with open(f, "rb"):  # 読み取りのみ（共有あり）
+        assert pipeline.wait_released(f, 0, readers_ok=True)
+        assert not pipeline.wait_released(f, 0)  # 従来の排他待ちでは待たされる
+    with open(f, "r+b"):  # 書き込み用に開いている
+        assert not pipeline.wait_released(f, 0, readers_ok=True)
+    transfer.seal(f)
+    with pytest.raises(PermissionError), open(f, "r+b"):
+        pass
+    transfer.unlink(f)
+    assert not f.exists()
+
+
+def test_work_folder_is_excluded_from_content_indexing_and_new_files_inherit(tmp_path):
+    import ctypes
+
+    attrs = ctypes.windll.kernel32.GetFileAttributesW
+    winenv.no_index(tmp_path)
+    (tmp_path / "key1").mkdir()
+    (tmp_path / "key1" / "chunk.pst").write_bytes(b"x")
+    for p in (tmp_path, tmp_path / "key1", tmp_path / "key1" / "chunk.pst"):
+        assert attrs(str(p)) & winenv.FILE_ATTRIBUTE_NOT_CONTENT_INDEXED

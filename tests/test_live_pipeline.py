@@ -327,7 +327,7 @@ def test_locked_verified_chunk_is_retained_and_resumed_without_recopy(env, monke
     src.mails = [m for m in src.mails if m["bucket"] == bucket]
     waits = []
 
-    def locked(path, seconds):
+    def locked(path, seconds, **k):
         waits.append(path)
         return len(waits) == 1  # 照合後に検索インデックス処理が開く
 
@@ -338,7 +338,7 @@ def test_locked_verified_chunk_is_retained_and_resumed_without_recopy(env, monke
     assert e["chunks"][0]["status"] == "VERIFIED"
     assert waits[0].exists() and not nas_files(tmp)
     first = e["chunks"][0].copy()
-    monkeypatch.setattr(pipeline, "wait_released", lambda *a: True)
+    monkeypatch.setattr(pipeline, "wait_released", lambda *a, **k: True)
     copies = []
     src.on_copy = lambda: copies.append(1)
     r._process_live(e)
@@ -362,7 +362,7 @@ def test_live_hash_retries_if_file_is_locked_again_after_release(env, monkeypatc
             raise PermissionError(13, "locked again")
         return original(path)
 
-    monkeypatch.setattr(pipeline, "wait_released", lambda *a: True)
+    monkeypatch.setattr(pipeline, "wait_released", lambda *a, **k: True)
     monkeypatch.setattr(pipeline.transfer, "sha256_file", hash_file)
     assert ops.local_sha(pst) == original(pst)
     assert len(calls) == 2
@@ -376,11 +376,11 @@ def test_built_chunk_keeps_state_when_locked_during_resume(env, monkeypatch):
         r._process_live(e)
     assert e["chunks"][0]["status"] == "BUILT"
     monkeypatch.setattr(pipeline.LiveOps, "upload", original)
-    monkeypatch.setattr(pipeline, "wait_released", lambda *a: False)
+    monkeypatch.setattr(pipeline, "wait_released", lambda *a, **k: False)
     r._process_live(e)
     assert e["status"] == "RETRY_PENDING" and e["last_error"]["code"] == "PST_LOCKED"
     assert e["chunks"][0]["status"] == "BUILT"
-    monkeypatch.setattr(pipeline, "wait_released", lambda *a: True)
+    monkeypatch.setattr(pipeline, "wait_released", lambda *a, **k: True)
     r._process_live(e)
     assert e["status"] == "COMPLETED"
 
@@ -398,9 +398,9 @@ def test_live_hash_handles_real_windows_sharing_lock(env, monkeypatch, release):
     attempts = []
     original = pipeline.transfer.open_exclusive
 
-    def open_file(path):
+    def open_file(path, **k):
         attempts.append(path)
-        return original(path)
+        return original(path, **k)
 
     monkeypatch.setattr(pipeline.transfer, "open_exclusive", open_file)
     try:
@@ -425,7 +425,7 @@ def test_live_upload_waits_after_taking_transfer_slot(env, monkeypatch):
     ops = pipeline.LiveOps(r.cfg, None, tmp, tmp / "nas", [])
     pst = tmp / "locked.pst"
     pst.write_bytes(b"pst")
-    monkeypatch.setattr(pipeline, "wait_released", lambda *a: False)
+    monkeypatch.setattr(pipeline, "wait_released", lambda *a, **k: False)
     monkeypatch.setattr(pipeline.transfer, "upload", lambda *a: pytest.fail("ロック中に転送してはいけない"))
     with pytest.raises(StepError) as ex:
         ops.upload(pst, pst.name, "sha")
@@ -460,3 +460,51 @@ def test_off_setting_holds_large_pst_with_a_message_that_says_so(env, monkeypatc
     monkeypatch.setattr(r, "_mapi_ok", lambda: True)
     assert r._wants_live(e) is False
     assert e["last_error"]["code"] == "LIVE_SPLIT_UNAVAILABLE" and "live_split" in e["last_error"]["message"]
+
+
+# ---- §19 成果物の封印と、書き換えられた束の作り直し ----------------------------------------------
+
+
+def test_built_chunk_is_sealed_against_writers(env, monkeypatch):
+    r, e, src, tmp = env
+    monkeypatch.setattr(pipeline.LiveOps, "upload", lambda *a: (_ for _ in ()).throw(Crash()))
+    with pytest.raises(Crash):
+        r._process_live(e)
+    built = r.cfg.work_path / "key1" / e["chunks"][0]["name"]
+    assert e["chunks"][0]["status"] == "BUILT" and not os.access(built, os.W_OK)
+    with pytest.raises(PermissionError), open(built, "r+b"):  # Windows Search 等の書き込み
+        pass
+    pipeline.transfer.rmtree(r.cfg.work_path / "key1")  # 封印されていても作業フォルダーは消せる
+    assert not (r.cfg.work_path / "key1").exists()
+
+
+def test_chunk_changed_after_hashing_is_rebuilt_not_failed(env, monkeypatch):
+    """1.2.4 までの束（未封印）が、記録した SHA-256 の後で書き換えられていた（wada.m 等）。"""
+    r, e, src, tmp = env
+    original = pipeline.LiveOps.upload
+    monkeypatch.setattr(pipeline.LiveOps, "upload", lambda *a: (_ for _ in ()).throw(Crash()))
+    with pytest.raises(Crash):
+        r._process_live(e)
+    monkeypatch.setattr(pipeline.LiveOps, "upload", original)
+    built = r.cfg.work_path / "key1" / e["chunks"][0]["name"]
+    pipeline.transfer.unseal(built)
+    built.write_bytes(built.read_bytes() + b"indexed")
+    r._process_live(e)
+    assert e["status"] == "COMPLETED" and [c["status"] for c in e["chunks"]] == ["UPLOADED"] * len(e["chunks"])
+    assert all(transfer_sha(tmp, c) == c["sha256"] for c in e["chunks"])
+
+
+def transfer_sha(tmp, chunk):
+    return pipeline.transfer.sha256_file(next((tmp / "nas").rglob(chunk["name"])))
+
+
+@pytest.mark.parametrize("code", ["HASH_MISMATCH", "CHUNK_MISMATCH"])
+def test_reset_after_chunk_level_failure_keeps_plan_and_uploaded_chunks(env, code):
+    r, e, src, tmp = env
+    remote = "users/a@x.jp/PC1/big_key1_1"
+    e.update(status="FAILED", remote_dir=remote, chunks=[{"bucket": "new", "seq": 1}])
+    e["last_error"] = {"code": code, "at": "2026-11-16T10:00:00+09:00"}
+    r.st.save()
+    assert pipeline.reset(tmp / "home", "key1")
+    e2 = read_json(tmp / "home" / "state.json", {})["psts"]["key1"]
+    assert (e2["status"], e2["remote_dir"], e2["generation"], len(e2["chunks"])) == ("PENDING", remote, 1, 1)

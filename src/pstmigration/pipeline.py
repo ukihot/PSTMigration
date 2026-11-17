@@ -79,9 +79,13 @@ def _add_duration(entry: dict, phase: str, started: float) -> None:
     d[f"{phase}_sec"] = round(d.get(f"{phase}_sec", 0) + time.monotonic() - started, 1)
 
 
+class ArtifactChanged(Exception):
+    """成果物が書き換えられていたため、スナップショットから取り直す（エラーではない）。"""
+
+
 def _reset_to_snapshot(entry: dict, work: Path, code: str) -> None:
     """作業ファイルを捨て、次回ログオフでスナップショットを取り直す。"""
-    shutil.rmtree(work, ignore_errors=True)
+    transfer.rmtree(work)
     entry.update(checkpoint=None, snapshot_at=None, outputs={}, status="PENDING")
     warn(entry, code)
     log.warning("PST %s: %s のためスナップショットから再取得します", entry["key"], code)
@@ -89,7 +93,7 @@ def _reset_to_snapshot(entry: dict, work: Path, code: str) -> None:
 
 def _restart(entry: dict, work: Path) -> None:
     """ログオフ時のスナップショットから全部やり直す（新しい世代として別フォルダーに出す）。"""
-    shutil.rmtree(work, ignore_errors=True)
+    transfer.rmtree(work)
     entry.update(
         status="PENDING",
         checkpoint=None,
@@ -120,13 +124,16 @@ def locked_error(path: Path, msg: str) -> StepError:
     return StepError("PST_LOCKED", f"{msg}: {path}" + (f"（使用中: {', '.join(who)}）" if who else ""), transient=True)
 
 
-def wait_released(path: Path, seconds: float) -> bool:
-    """Outlook・Windows Search 等がファイルを手放すまで待つ（設計書 §5.5）。"""
+def wait_released(path: Path, seconds: float, *, readers_ok: bool = False) -> bool:
+    """Outlook・Windows Search 等がファイルを手放すまで待つ（設計書 §5.5）。
+
+    readers_ok=True：読むだけのプロセスは待たない（封印済みの成果物のハッシュ計算・転送用。§19）。
+    """
     deadline = time.monotonic() + seconds
     logged = False
     while True:
         try:
-            transfer.open_exclusive(path).Close()
+            transfer.open_exclusive(path, readers_ok=readers_ok).Close()
             return True
         except pywintypes.error as e:
             if e.winerror in (2, 3):  # ファイルなし・フォルダーなし
@@ -195,8 +202,9 @@ def run_snapshot(cfg: Config, home: Path) -> None:
                 log.info("PST %s: 今回の上限を使い切ったため次回ログオフへ", e["key"])
                 continue
             work = cfg.work_path / e["key"]
-            shutil.rmtree(work, ignore_errors=True)  # 新しい世代の始まり。前の世代の scan.json 等を使わせない
+            transfer.rmtree(work)  # 新しい世代の始まり。前の世代の scan.json 等を使わせない
             work.mkdir(parents=True, exist_ok=True)
+            winenv.no_index(work)
             _check_disk(work, rules.disk_needed(size, cfg.disk_factor, cfg.disk_reserve_gb))
             t0 = time.monotonic()
             copy_snapshot(src, work / SNAPSHOT)
@@ -273,18 +281,24 @@ class LiveOps:
         return mapilive.ChunkWriter(path, self.source, folders, pause_ms=self.cfg.split_pause_ms)
 
     def rows(self, path: Path, need: set) -> list[dict]:
+        transfer.unseal(path)  # 封印後に落ちて VERIFIED から照合し直す場合（MAPI で開くため）
         self._wait_local(path)
         return mapilive.read_chunk(path, need)["rows"]
 
-    def _wait_local(self, path: Path, seconds: float | None = None) -> None:
-        if not wait_released(path, self.cfg.release_wait_sec if seconds is None else seconds):
+    def _wait_local(self, path: Path, seconds: float | None = None, *, readers_ok: bool = False) -> None:
+        wait = self.cfg.release_wait_sec if seconds is None else seconds
+        if not wait_released(path, wait, readers_ok=readers_ok):
             raise locked_error(path, "他のプロセスがファイルを解放しません")
 
     def local_sha(self, path: Path) -> str:
-        """照合で開き直したPSTも解放を待つ。確認直後の再ロックは同じ待機期限内で再試行。"""
+        """封印してから SHA-256 を計算する（§19）。書き込み用に開いているプロセスが手放すのを待つ。
+
+        確認直後の再ロックは同じ待機期限内で再試行。
+        """
+        transfer.seal(path)
         deadline = time.monotonic() + self.cfg.release_wait_sec
         while True:
-            self._wait_local(path, max(0, deadline - time.monotonic()))
+            self._wait_local(path, max(0, deadline - time.monotonic()), readers_ok=True)
             try:
                 return transfer.sha256_file(path)
             except PermissionError as ex:
@@ -297,15 +311,15 @@ class LiveOps:
         """7z にして 7z t に合格したら束PSTを消す（現行 §6 と同じ手順）。"""
         self._wait_local(pst)
         c, archive = self.cfg, pst.with_suffix(".7z")
-        archive.unlink(missing_ok=True)
+        transfer.unlink(archive)
         args = ["a", "-t7z", "-m0=lzma2", f"-mx={c.sevenzip_level}", f"-mmt={c.sevenzip_threads}", "-y"]
         _run_7z([*args, archive.name, pst.name], pst.parent, "ARCHIVE_FAILED")
         try:
             _run_7z(["t", archive.name], pst.parent, "ARCHIVE_TEST_FAILED")
         except StepError:
-            archive.unlink(missing_ok=True)
+            transfer.unlink(archive)
             raise
-        pst.unlink()
+        transfer.unlink(pst)
         return archive
 
     def _nas(self, fn):
@@ -327,7 +341,7 @@ class LiveOps:
 
     def upload(self, local: Path, name: str, sha: str) -> None:
         with transfer.slot(self.cfg.server_path, self.cfg.slot_wait_min):  # 束ごとに枠を取る（§16.11）
-            self._wait_local(local)
+            self._wait_local(local, readers_ok=True)
             transfer.upload(local, self.remote / name, sha, self.cfg.transfer_max_mbps)
 
 
@@ -390,6 +404,8 @@ class Runner:
             if apply_resets(self.st.psts, self.cfg.server_path / "_admin" / "reset.json", _computer()):
                 self.st.save()
             purge_orphan_work(self.cfg.work_path, self.st.psts)
+            if self.cfg.work_path.is_dir():
+                winenv.no_index(self.cfg.work_path)  # 以後に作るフォルダー・束も引き継ぐ
             for e in list(self.st.psts.values()):
                 if self.ol_lost:
                     break
@@ -566,8 +582,9 @@ class Runner:
         if plan is None:
             if e.get("chunks"):  # 計画が失われたのに束の記録がある：新しい世代として別フォルダーに作り直す
                 _new_live_generation(e)
-            shutil.rmtree(work, ignore_errors=True)
+            transfer.rmtree(work)
         work.mkdir(parents=True, exist_ok=True)
+        winenv.no_index(work)
         if plan is None:
             limits = self._limits()
             free = shutil.disk_usage(work).free
@@ -680,8 +697,9 @@ class Runner:
             # 前回の残りは cleanup() で切り離し済み。Outlook が手放すのを待って作り直す
             if not wait_released(pst, self.cfg.release_wait_sec):
                 raise locked_error(pst, "Outlook がファイルを解放しません")
-            shutil.rmtree(work, ignore_errors=True)
+            transfer.rmtree(work)
             work.mkdir(parents=True, exist_ok=True)
+            winenv.no_index(work)
             sources = self._outlook().contact_sources(self.cfg.work_path)
             count = mapilive.export_contacts(pst, self.profile, sources)
             if count:
@@ -698,7 +716,7 @@ class Runner:
                 c.update(remote_path=str(remote), size=pst.stat().st_size)
             c.update(backup_at=now_iso(), count=count, last_error=None)
             log.info("連絡先バックアップ: %d 件", count)
-            shutil.rmtree(work, ignore_errors=True)
+            transfer.rmtree(work)
         except Exception as ex:  # 連絡先が失敗してもメール移行は続ける
             self._ol_died()
             code = getattr(ex, "code", "OUTLOOK_COM" if isinstance(ex, pywintypes.com_error) else "UNEXPECTED")
@@ -729,6 +747,8 @@ class Runner:
                 self.st.save()
             if e["checkpoint"] == "TRANSFERRED":
                 self._finish(e, work)
+        except ArtifactChanged:
+            return  # スナップショットから取り直す（PENDING に戻し済み）
         except Exception as ex:  # 想定外でも他のPSTの処理は続ける
             apply_error(e, self._classify(e, ex), self.cfg.max_attempts, cause=ex)
 
@@ -789,10 +809,16 @@ class Runner:
         for o in self._snapshot_outputs(e):
             local = work / o["name"]
             if local.exists():
-                if not wait_released(local, self.cfg.release_wait_sec):
+                if not wait_released(local, self.cfg.release_wait_sec, readers_ok=True):
                     raise locked_error(local, "ファイルを解放しません")
                 if local.stat().st_size != o["size"] or transfer.sha256_file(local) != o["sha256"]:
-                    raise StepError("ARTIFACT_MISMATCH", f"ローカル成果物が検証記録と違います: {local}", final=True)
+                    # 元PSTは手元に残っている。成果物だけが（封印前の版で Windows Search 等に）書き換えられたので、
+                    # 次のログオフでスナップショットから取り直す。途中まで送った NAS のフォルダーは後で消す（§19）
+                    log.warning("PST %s: ローカル成果物が記録と違うため取り直します: %s", e["key"], local)
+                    if e.get("remote_dir"):
+                        e.setdefault("stale_remote_dirs", []).append(e["remote_dir"])
+                    _reset_to_snapshot(e, work, "ARTIFACT_CHANGED")
+                    raise ArtifactChanged
                 continue
             # 正式名への転送後、チェックポイント保存前に落ちた場合は NAS の検証済みコピーを再利用。
             remote = self.cfg.server_path / e["remote_dir"] / o["name"]
@@ -902,7 +928,7 @@ class Runner:
             self._let_go()
             for p in (snap, old_path, new_path):
                 wait_released(p, self.cfg.release_wait_sec)
-            shutil.rmtree(work, ignore_errors=True)
+            transfer.rmtree(work)
             e.update(snapshot_at=None, outputs={})
             raise StepError("COUNT_MISMATCH", " / ".join(bad[:5]))
         e["checkpoint"] = "SPLIT"
@@ -919,13 +945,14 @@ class Runner:
             if not wait_released(p, self.cfg.release_wait_sec):
                 raise locked_error(p, "Outlook がファイルを解放しません")
         (work / SNAPSHOT).unlink(missing_ok=True)
-        archive.unlink(missing_ok=True)
+        transfer.unlink(archive)
 
         # 0件の側はファイルを作らない（空のPST・7zを置いても後続作業の邪魔になるだけ）
         c = self.cfg
         counts = e.get("counts") or {}
         e["outputs"] = {}
         if counts.get("new", 0):
+            transfer.seal(new_pst)  # 記録した SHA-256 から変わらないように（Windows Search 等。§19）
             e["outputs"]["new_pst"] = {
                 "name": new_pst.name,
                 "size": new_pst.stat().st_size,
@@ -934,9 +961,9 @@ class Runner:
             if e["outputs"]["new_pst"]["size"] > c.new_pst_warn_gb * GB:
                 warn(e, "NEW_PST_OVER_LIMIT")
         else:
-            new_pst.unlink(missing_ok=True)
+            transfer.unlink(new_pst)
         if not counts.get("old", 0):
-            old_pst.unlink(missing_ok=True)
+            transfer.unlink(old_pst)
             e["checkpoint"] = "ARCHIVED"
             _add_duration(e, "compress", t0)
             self.st.save()
@@ -964,9 +991,10 @@ class Runner:
         try:
             _run_7z(["t", archive.name], work, "ARCHIVE_TEST_FAILED")
         except StepError:
-            archive.unlink(missing_ok=True)
+            transfer.unlink(archive)
             raise
 
+        transfer.seal(archive)
         pst_size, zip_size = old_pst.stat().st_size, archive.stat().st_size
         e["archive"] = {
             "pst_size": pst_size,
@@ -977,7 +1005,7 @@ class Runner:
         e["checkpoint"] = "ARCHIVED"
         _add_duration(e, "compress", t0)
         self.st.save()
-        old_pst.unlink()  # 7z テスト合格後のみ削除（設計書 §7.3）
+        transfer.unlink(old_pst)  # 7z テスト合格後のみ削除（設計書 §7.3）
 
     def _transfer(self, e: dict, work: Path) -> None:
         """設計書 §8.3。"""
@@ -1017,7 +1045,7 @@ class Runner:
         if status == "COMPLETED":
             e["last_error"] = None  # 途中で再試行した名残を台帳に残さない
         e["finished_at"] = rep["finished_at"]
-        shutil.rmtree(work, ignore_errors=True)
+        transfer.rmtree(work)
         log.info("PST %s: %s", e["key"], status)
 
 
@@ -1035,8 +1063,12 @@ def reset(home: Path, key: str) -> bool:
     return True
 
 
+# ライブ分割で、計画は正しく束だけが駄目だった失敗。reset 後も計画と送り済みの束を使い、続きから再開する（§19）
+KEEP_PLAN_ON_RESET = {"HASH_MISMATCH", "CHUNK_MISMATCH"}
+
+
 def _reset_entry(e: dict) -> None:
-    if e.get("split_mode") == "live":
+    if e.get("split_mode") == "live" and (e.get("last_error") or {}).get("code") not in KEEP_PLAN_ON_RESET:
         _new_live_generation(e)
     e.update(status="PENDING", attempts=0, last_error=None)
 
@@ -1052,7 +1084,7 @@ def purge_orphan_work(work_root: Path, psts: dict) -> None:
         e = psts.get(d.name)
         if d.is_dir() and d.name != CONTACTS_DIR and (e is None or e["status"] == "COMPLETED"):
             log.info("残っていた作業フォルダーを消します: %s", d)
-            shutil.rmtree(d, ignore_errors=True)
+            transfer.rmtree(d)
 
 
 def apply_resets(psts: dict, path: Path, computer: str) -> list[str]:

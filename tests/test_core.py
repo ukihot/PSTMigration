@@ -206,7 +206,8 @@ def test_upload_hash_mismatch_discards_partial(tmp_path):
     with pytest.raises(StepError) as ex:
         transfer.upload(src, dst, "0" * 64, max_mbps=0)
     assert ex.value.code == "HASH_MISMATCH"
-    assert ex.value.final and ex.value.details["local_matches_expected"] is False
+    # ローカルが記録と違う＝他プロセスが書き換えた。FAILED にせず、再開時に作り直させる（§19）
+    assert ex.value.transient and not ex.value.final and ex.value.details["local_matches_expected"] is False
     assert ex.value.details["stage"] == "transfer_verify"
     assert not dst.exists() and not (tmp_path / "r" / "a.pst.partial").exists()
 

@@ -77,13 +77,27 @@ def test_transfer_disconnect_reuses_already_uploaded_files(archived, monkeypatch
     assert read_json(remote.parent / "report.json", {})["errors"] == []
 
 
-@pytest.mark.parametrize("damage", ["same_size", "missing", "metadata"])
+def test_archived_pst_changed_after_hashing_is_taken_again_from_snapshot(archived):
+    """封印前の版で Windows Search 等が成果物PSTを書き換えた（11/13〜17 の ARTIFACT_MISMATCH）。§19
+
+    元PSTは手元にあるので FAILED にせず、次のログオフでスナップショットから取り直す。
+    """
+    r, e, work = archived
+    local = work / e["outputs"]["new_pst"]["name"]
+    transfer.unseal(local)
+    local.write_bytes(b"bad mail")
+    old_remote = e["remote_dir"]
+    r._process(e)
+    assert (e["status"], e["checkpoint"], e["snapshot_at"]) == ("PENDING", None, None)
+    assert "ARTIFACT_CHANGED" in e["warnings"] and e["stale_remote_dirs"] == [old_remote]
+    assert not work.exists() and not list(r.cfg.server_path.rglob("report.json"))
+
+
+@pytest.mark.parametrize("damage", ["missing", "metadata"])
 def test_invalid_archived_artifacts_are_preserved_and_not_completed(archived, damage):
     r, e, work = archived
     local = work / e["outputs"]["new_pst"]["name"]
-    if damage == "same_size":
-        local.write_bytes(b"bad mail")
-    elif damage == "missing":
+    if damage == "missing":
         local.unlink()
     else:
         e["outputs"] = {}

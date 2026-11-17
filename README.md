@@ -402,6 +402,8 @@ Get-ScheduledTask -TaskName PSTMigration                 # タスクがある
 
 ### バージョンアップ
 
+1.2.5（2026-11-17）：**SHA-256 を記録した成果物を Windows Search 等に書き換えさせない**。記録の直前に読み取り専用にし、作業フォルダーは索引の対象外（中身を索引しない属性）にする。読み取り専用の成果物は、読むだけのプロセスがいても待たずにハッシュ計算・転送する。書き換えられていた場合は FAILED にせず、ライブ分割はその束だけ作り直し、スナップショット方式は次のログオフで取り直す（`ARTIFACT_CHANGED`）。ライブ分割の `HASH_MISMATCH`・`CHUNK_MISMATCH` を reset したときは計画と送り済みの束を使って続きから再開する。照合で件名だけが違うメール（フォルダー・SearchKey・日時・クラス・添付有無が同じ）は同じメールとみなす。設計書 §19。
+
 1.2.4（2026-11-12）：**32ビット版 Outlook の PC に対応**（`PSTMigration32.exe` を同梱。`PSTMigration.exe` が Outlook のビット数を見て任せる。従来は 64ビットの EXE から MAPI を使えず、連絡先バックアップ `OUTLOOK_COM` と `LIVE_SPLIT_UNAVAILABLE` になっていた）。NAS の `_admin\reset.json` で FAILED をPCごとに戻せるようにした（[FAILED を再試行させる](#failed-を再試行させる)）。診断の追加：PCの環境（ツール/Outlook のビット数・Office の版・空き容量・作業フォルダー容量・NAS 接続可否・MAPI の失敗理由）を status.json と `_admin\pcs.csv` に、`PST_LOCKED` に掴んでいるプロセス名、転送失敗に段階・転送済みバイト・経過秒、直近20回分の実行ログを NAS の `users\<所有者>\<PC>\logs\` に置く。ライブ分割の転送で、途切れた `.partial` の末尾64MBを書き直してから再開する。転送後の不一致でローカルの束を読み直せないとき（別プロセスが使用中）を `ACCESS_DENIED` ではなく `HASH_MISMATCH`（再試行）にする。計画後に元PSTのフォルダーが見つからないときは `SOURCE_CHANGED_DURING_COPY` にし、同じ階層の同名フォルダーもたどる。`CHUNK_MISMATCH` に指紋のどの項目が違うか（件名は値なし）を出す。完了済み・台帳に無いPSTの作業フォルダーを消す。設計書 §18。
 
 1.2.3（2026-11-04）：障害解析と検証済み成果物からの再開を改善。`UNEXPECTED` は即 `FAILED` にして、例外クラス・内部例外付きスタックトレース・発生工程・発生時バージョンを `last_error` に保存する。`--aggregate` で詳細を `_admin/errors.json` に集約する。`ARCHIVED` の再開時はサイズとSHA-256を確認し、不正な成果物は消さずに停止する。`TRANSFERRED` からの完了登録再開もNASを照合する。ライブ分割は調査前にも最低限の空き容量を確認する。詳細と復旧手順は設計書 §17。

@@ -70,6 +70,20 @@ def snapshot(work: Path) -> dict:
     return out
 
 
+FILE_ATTRIBUTE_NOT_CONTENT_INDEXED = 0x2000
+
+
+def no_index(path: Path) -> None:
+    """Windows Search に中身を索引させない（作業フォルダー・成果物。§19）。
+
+    フォルダーに付けると、中に新しく作るファイル・フォルダーも引き継ぐ。
+    """
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    attrs = k32.GetFileAttributesW(str(path))
+    if attrs != 0xFFFFFFFF and not attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED:
+        k32.SetFileAttributesW(str(path), attrs | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)
+
+
 # ---- Restart Manager：ファイルを使用中のプロセス -------------------------------------------------
 
 

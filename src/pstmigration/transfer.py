@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
+import shutil
+import stat
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -16,6 +19,7 @@ import win32file
 import win32netcon
 import win32wnet
 
+from pstmigration import winenv
 from pstmigration.state import StepError
 
 log = logging.getLogger(__name__)
@@ -52,9 +56,41 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def open_exclusive(path: Path):
-    """共有なしで開く。他プロセスが開いていれば pywintypes.error。"""
-    return win32file.CreateFile(str(path), win32con.GENERIC_READ, 0, None, win32con.OPEN_EXISTING, 0, None)
+def open_exclusive(path: Path, *, readers_ok: bool = False):
+    """共有なしで開く。他プロセスが開いていれば pywintypes.error。
+
+    readers_ok=True なら読み取りだけは共有する（書き込み用に開いているプロセスがいれば失敗）。
+    """
+    share = win32con.FILE_SHARE_READ if readers_ok else 0
+    return win32file.CreateFile(str(path), win32con.GENERIC_READ, share, None, win32con.OPEN_EXISTING, 0, None)
+
+
+def seal(path: Path) -> None:
+    """読み取り専用にする。SHA-256 を記録した成果物を Windows Search 等に書き換えさせない（設計書 §19）。"""
+    os.chmod(path, stat.S_IREAD)
+    winenv.no_index(path)
+
+
+def unseal(path: Path) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+
+
+def unlink(path: Path) -> None:
+    """読み取り専用でも消す。無ければ何もしない。"""
+    unseal(path)
+    path.unlink(missing_ok=True)
+
+
+def rmtree(path: Path) -> None:
+    """読み取り専用のファイルを含むフォルダーも消す。消せないもの（使用中）は残して続ける。"""
+
+    def force(func, p, _exc):
+        with contextlib.suppress(OSError):
+            os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+            func(p)
+
+    shutil.rmtree(path, onexc=force)
 
 
 @contextmanager
@@ -145,8 +181,9 @@ def upload(src: Path, dst: Path, sha256: str, max_mbps: float, *, overwrite: boo
             raise StepError(
                 "HASH_MISMATCH",
                 f"転送後のSHA-256が一致しません: {dst}",
-                final=local_sha is not None and local_sha != sha256,
-                transient=local_sha is None,
+                # ローカルが記録と違う（他プロセスが書き換えた）・読めないときは、回数に数えず次回に回す。
+                # 呼び出し側が再開時にローカルを照合し直し、束の作り直し・スナップショットの取り直しをする
+                transient=local_sha != sha256,
                 details={
                     "stage": "transfer_verify",
                     "source": str(src),

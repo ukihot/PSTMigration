@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from pathlib import Path
 
+from pstmigration import transfer
 from pstmigration.state import StepError
+
+log = logging.getLogger(__name__)
 
 GB = 1024**3
 BUCKETS = ("new", "old")
@@ -149,12 +153,38 @@ def mismatches(expected: list[dict], actual: list[dict], need: set[tuple]) -> li
         if (r["k"], r["p"]) in need and r.get("h") is None
     ]
     want, got = Counter(map(key, expected)), Counter(map(key, actual))
+    missing, extra = _pair_subject_only(want - got, got - want)
     return (
         no_hash
-        + _fingerprint_diffs(want - got, got - want)
-        + [f"欠落 {k[0]} key={k[1]} ×{n}" for k, n in (want - got).items()]
-        + [f"余計 {k[0]} key={k[1]} ×{n}" for k, n in (got - want).items()]
+        + _fingerprint_diffs(missing, extra)
+        + [f"欠落 {k[0]} key={k[1]} ×{n}" for k, n in missing.items()]
+        + [f"余計 {k[0]} key={k[1]} ×{n}" for k, n in extra.items()]
     )
+
+
+def _pair_subject_only(missing: Counter, extra: Counter) -> tuple[Counter, Counter]:
+    """件名だけが違う欠落と余計を、同じメールとして打ち消す（設計書 §19）。
+
+    CopyMessages で件名（PR_SUBJECT）の表現が変わるメールが実在する（別の日に同じ key で再発）。
+    フォルダー・SearchKey・配信日時・送信日時・クラス・添付有無がすべて同じで、どちらも本文ハッシュでの区別が
+    要らない組（h が無い）に限る。ハッシュが要る組（同じ SearchKey＋指紋が複数）は従来どおり不一致にする。
+    """
+    missing, extra = Counter(missing), Counter(extra)
+    for m in list(missing):
+        f, k, p, h = m
+        a = p.rsplit("|", 4)
+        if h is not None or len(a) != len(_FP_FIELDS):
+            continue
+        for x in list(extra):
+            b = x[2].rsplit("|", 4)
+            if x[:2] == (f, k) and x[3] is None and len(b) == len(a) and a[1:] == b[1:] and a[0] != b[0]:
+                n = min(missing[m], extra[x])
+                missing[m] -= n
+                extra[x] -= n
+                log.warning("件名だけが違うため同じメールとみなします: %s key=%s ×%d", f, k, n)
+                if not missing[m]:
+                    break
+    return +missing, +extra
 
 
 # ---- 束の作成・転送・再開（§16.5、§16.8） ------------------------------------------
@@ -221,7 +251,7 @@ class _Side:
 
     def remove_local(self, r: dict) -> None:
         for p in (self.pst(r["seq"]), self.work / r["name"]):
-            p.unlink(missing_ok=True)
+            transfer.unlink(p)  # 封印（読み取り専用）されていても消す
 
     def check(self, r_range: list[int], pst: Path) -> tuple[list[str], dict]:
         """束PSTの中身を計画の範囲と照合する。戻り値: (不一致の説明, サイズ差の分布)。"""
@@ -267,12 +297,12 @@ class _Side:
         seq = max((r["seq"] for r in self.mine()), default=0) + 1
         pst = self.pst(seq)
         for stale in (pst, pst.with_suffix(".7z")):  # 記録の無い作りかけ（前回この束の途中で落ちた）
-            stale.unlink(missing_ok=True)
+            transfer.unlink(stale)
         end = self.copy_until_full(pst, start, target, first=seq == 1)
         # 閉じると実ファイルサイズが増えうるので、閉じた後の最終サイズで空きを確かめ直す
         pst_size = ops.file_size(pst)
         if ops.free_bytes() < lim["reserve"]:
-            pst.unlink(missing_ok=True)
+            transfer.unlink(pst)
             raise StepError(
                 "DISK_SPACE",
                 f"{pst.name} を閉じた後の空き {ops.free_bytes() / GB:.1f}GB が予備を下回ったため捨てた",
@@ -280,7 +310,7 @@ class _Side:
             )
         bad, deltas = self.check([start, end], pst)
         if bad:
-            pst.unlink(missing_ok=True)
+            transfer.unlink(pst)
             raise StepError("CHUNK_MISMATCH", f"{pst.name}: " + " / ".join(bad[:5]), final=True)
         r = {
             "bucket": self.bucket,
