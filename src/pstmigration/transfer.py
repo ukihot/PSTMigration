@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import hashlib
 import logging
 import os
@@ -28,6 +29,41 @@ CHUNK = 4 * 1024 * 1024
 RESUME_BACKOFF = 64 * 1024 * 1024  # 再開時に捨てる .partial の末尾
 ERROR_SESSION_CREDENTIAL_CONFLICT = 1219
 
+# Python の read() は WinError を errno に変換して落とすことがある。
+# 同じスレッドの UCRT 値を I/O 直前に消し、失敗直後（close・ログ出力より前）に取得する。
+# 絶対パスでシステムの DLL を使う。32bit EXE は WOW64 が同じビット数の DLL に振り分ける。
+# PyInstaller の展開先に拡張子なしの "ucrtbase" として解決されるのを避ける。
+_crt = ctypes.CDLL(os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32", "ucrtbase.dll"))
+_crt._set_doserrno.argtypes = [ctypes.c_ulong]
+_crt._set_doserrno.restype = ctypes.c_int
+_crt._get_doserrno.argtypes = [ctypes.POINTER(ctypes.c_ulong)]
+_crt._get_doserrno.restype = ctypes.c_int
+
+
+def _hash_error(ex: OSError, path: Path, operation: str, offset: int) -> None:
+    native = ctypes.c_ulong()
+    got_native = _crt._get_doserrno(ctypes.byref(native)) == 0
+    winerror = getattr(ex, "winerror", None)
+    source = "exception" if winerror is not None else "unavailable"
+    if winerror is None and got_native and native.value:
+        winerror, source = native.value, "ucrt"
+    ex.io_details = {
+        "read_path": str(path),
+        "read_operation": operation,
+        "read_offset": offset,
+        "read_block_size": CHUNK,
+        "errno": ex.errno,
+        "winerror": winerror,
+        "winerror_source": source,
+        "retry_count": 0,
+    }
+    log.warning("SHA-256 読み取り失敗: %s", ex.io_details)
+
+
+def read_error_details(ex: OSError) -> dict:
+    """元例外を変えずに付加した読取診断。errno から WinError を推測しない。"""
+    return dict(getattr(ex, "io_details", {}))
+
 
 def connect(server_root: str, user: str, password: str) -> bool:
     """NAS のローカルアカウントで共有に接続する（ドライブ文字なし・非永続）。
@@ -50,9 +86,25 @@ def connect(server_root: str, user: str, password: str) -> bool:
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(CHUNK):
+    offset = 0
+    _crt._set_doserrno(0)
+    try:
+        f = open(path, "rb")  # noqa: SIM115 -- open の失敗直後に CRT エラーを取得する
+    except OSError as ex:
+        _hash_error(ex, path, "open", offset)
+        raise
+    with f:
+        while True:
+            _crt._set_doserrno(0)
+            try:
+                chunk = f.read(CHUNK)
+            except OSError as ex:
+                _hash_error(ex, path, "read", offset)
+                raise
+            if not chunk:
+                break
             h.update(chunk)
+            offset += len(chunk)
     return h.hexdigest()
 
 
@@ -76,10 +128,29 @@ def unseal(path: Path) -> None:
         os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
 
 
-def unlink(path: Path) -> None:
-    """読み取り専用でも消す。無ければ何もしない。"""
-    unseal(path)
-    path.unlink(missing_ok=True)
+def unlink(path: Path, *, wait_sec: float = 0) -> None:
+    """読み取り専用でも消す。使用中なら期限内で削除自体を再試行する。"""
+    deadline = time.monotonic() + wait_sec
+    retries = 0
+    while True:
+        try:
+            unseal(path)
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError as ex:
+            if time.monotonic() >= deadline:
+                ex.io_details = {
+                    "operation": "delete",
+                    "path": str(path),
+                    "retry_count": retries,
+                    "errno": ex.errno,
+                    "winerror": getattr(ex, "winerror", None),
+                }
+                raise
+            if not retries:
+                log.info("削除の解放待ち（上限 %.0f 秒）: %s", wait_sec, path)
+            retries += 1
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
 
 
 def rmtree(path: Path) -> None:
@@ -138,6 +209,7 @@ def upload(src: Path, dst: Path, sha256: str, max_mbps: float, *, overwrite: boo
         if overwrite:
             part.unlink(missing_ok=True)  # 前回の残りは中身が違うので続きからにしない
         elif dst.exists():
+            diag["stage"] = "verify_existing"
             if sha256_file(dst) == sha256:
                 log.info("転送済み: %s", dst)
                 return
@@ -215,6 +287,14 @@ def upload(src: Path, dst: Path, sha256: str, max_mbps: float, *, overwrite: boo
     except StepError:
         raise
     except OSError as e:
-        diag.update(elapsed_s=round(time.monotonic() - t0), winerror=getattr(e, "winerror", None), file=e.filename)
+        diag.update(
+            elapsed_s=round(time.monotonic() - t0),
+            errno=e.errno,
+            winerror=getattr(e, "winerror", None),
+            file=e.filename,
+        )
+        diag.update(read_error_details(e))
+        if diag["stage"] in ("verify", "verify_existing"):
+            diag["verify_read_offset"] = diag.get("read_offset")
         code = "ACCESS_DENIED" if isinstance(e, PermissionError) else "NETWORK"
         raise StepError(code, str(e), transient=True, details=diag) from e

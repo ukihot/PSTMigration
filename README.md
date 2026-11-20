@@ -402,6 +402,8 @@ Get-ScheduledTask -TaskName PSTMigration                 # タスクがある
 
 ### バージョンアップ
 
+1.2.6（2026-11-20）：**照合不一致を、束の削除失敗で隠さない**。`CHUNK_MISMATCH` の詳細に削除待ちと後始末のエラーを残す。残った束は次の作成前に削除し、ロック中は再利用しない。ライブ分割の残骸・作業ファイル削除は `release_wait_sec` の範囲で再試行する。スナップショット方式も、ハッシュ読み取り中のロックは期限内で先頭から再計算する。NAS 照合の診断には、転送再開位置とは別に `verify_read_offset`、対象ファイル、読取サイズ、errno、取得できた元の WinError と出典を記録する。取得できない WinError は推測せず空にする。NAS の読み取り方式・4MiB のバッファ・再送方式は変更していない。設計書 §20。
+
 1.2.5（2026-11-17）：**SHA-256 を記録した成果物を Windows Search 等に書き換えさせない**。記録の直前に読み取り専用にし、作業フォルダーは索引の対象外（中身を索引しない属性）にする。読み取り専用の成果物は、読むだけのプロセスがいても待たずにハッシュ計算・転送する。書き換えられていた場合は FAILED にせず、ライブ分割はその束だけ作り直し、スナップショット方式は次のログオフで取り直す（`ARTIFACT_CHANGED`）。ライブ分割の `HASH_MISMATCH`・`CHUNK_MISMATCH` を reset したときは計画と送り済みの束を使って続きから再開する。照合で件名だけが違うメール（フォルダー・SearchKey・日時・クラス・添付有無が同じ）は同じメールとみなす。設計書 §19。
 
 1.2.4（2026-11-12）：**32ビット版 Outlook の PC に対応**（`PSTMigration32.exe` を同梱。`PSTMigration.exe` が Outlook のビット数を見て任せる。従来は 64ビットの EXE から MAPI を使えず、連絡先バックアップ `OUTLOOK_COM` と `LIVE_SPLIT_UNAVAILABLE` になっていた）。NAS の `_admin\reset.json` で FAILED をPCごとに戻せるようにした（[FAILED を再試行させる](#failed-を再試行させる)）。診断の追加：PCの環境（ツール/Outlook のビット数・Office の版・空き容量・作業フォルダー容量・NAS 接続可否・MAPI の失敗理由）を status.json と `_admin\pcs.csv` に、`PST_LOCKED` に掴んでいるプロセス名、転送失敗に段階・転送済みバイト・経過秒、直近20回分の実行ログを NAS の `users\<所有者>\<PC>\logs\` に置く。ライブ分割の転送で、途切れた `.partial` の末尾64MBを書き直してから再開する。転送後の不一致でローカルの束を読み直せないとき（別プロセスが使用中）を `ACCESS_DENIED` ではなく `HASH_MISMATCH`（再試行）にする。計画後に元PSTのフォルダーが見つからないときは `SOURCE_CHANGED_DURING_COPY` にし、同じ階層の同名フォルダーもたどる。`CHUNK_MISMATCH` に指紋のどの項目が違うか（件名は値なし）を出す。完了済み・台帳に無いPSTの作業フォルダーを消す。設計書 §18。
@@ -478,6 +480,7 @@ Start-Process "\\tsuchiyoshi.private\NETLOGON\PSTMigration\PSTMigration.exe" -Ar
 | `LIVE_SPLIT_UNAVAILABLE` | ふつうの方式で処理できず、ライブ分割も使えない（`live_split = off`、または MAPI のセッションを張れない） | `live_split` を見直す。MAPI なら Office のビット数（64bit 前提）を確認 |
 | `CHUNKS_INCOMPLETE` / `STATE_CORRUPT` | 束の記録が計画を覆っていない（通常は起きない） | ログ確認。`--reset` |
 | `PST_LOCKED` | Outlook・Windows Search・ウイルス対策ソフト等が作業用PSTを手放さない | 解放を待って続行。待機上限を超えた場合は次回ログオン時に続きから |
+| `HASH_READ_FAILED` | ローカル成果物の SHA-256 計算中に、ロック以外の読み取りエラー | 成果物を保持して次回再試行。`last_error.details` の読取位置・errno・WinError を確認 |
 | `OUTLOOK_LOST` | 処理中に Outlook が終了・クラッシュした（社員が閉じた等） | 次回ログオン時に続きから。放置でよい。同じPCで毎回続くなら Outlook のクラッシュをイベントログで確認 |
 | `ARCHIVE_FAILED` / `ARCHIVE_TEST_FAILED` | 7z 圧縮・テストの失敗 | ログの7z出力を確認。AppLocker で `%TEMP%` 実行禁止なら設計書 §10.1 |
 | `SLOT_BUSY` | 転送枠が空かない | スロットを増やすか放置 |

@@ -193,7 +193,7 @@ def _pair_subject_only(missing: Counter, extra: Counter) -> tuple[Counter, Count
 #   free_bytes() / file_size(path) / open_chunk(path, first) -> writer(.copy(items), .close())
 #     first は各側の最初の束（_001）。空フォルダーを含む全階層をそこに作る
 #   rows(path, need) -> 束の中の行 / pack(pst) -> 7z（7z t 合格後に pst を消す）
-#   local_sha(path) -> 解放を待ってローカルファイルの SHA-256 を計算
+#   local_sha(path) / unlink(path) -> ロックの解放を待ってハッシュ計算・削除
 #   remote_exists(name) / remote_sha(name) / remote_delete(name)（正式名と .partial）/ upload(local, name, sha)
 # limits は bytes: max / min / reserve、比率: factor / plan_factor、1回のコピー: batch（bytes）/ batch_items
 
@@ -251,7 +251,7 @@ class _Side:
 
     def remove_local(self, r: dict) -> None:
         for p in (self.pst(r["seq"]), self.work / r["name"]):
-            transfer.unlink(p)  # 封印（読み取り専用）されていても消す
+            self.ops.unlink(p)  # 消せなければ束の記録を維持。未検証ファイルを再利用しない
 
     def check(self, r_range: list[int], pst: Path) -> tuple[list[str], dict]:
         """束PSTの中身を計画の範囲と照合する。戻り値: (不一致の説明, サイズ差の分布)。"""
@@ -297,12 +297,12 @@ class _Side:
         seq = max((r["seq"] for r in self.mine()), default=0) + 1
         pst = self.pst(seq)
         for stale in (pst, pst.with_suffix(".7z")):  # 記録の無い作りかけ（前回この束の途中で落ちた）
-            transfer.unlink(stale)
+            ops.unlink(stale)
         end = self.copy_until_full(pst, start, target, first=seq == 1)
         # 閉じると実ファイルサイズが増えうるので、閉じた後の最終サイズで空きを確かめ直す
         pst_size = ops.file_size(pst)
         if ops.free_bytes() < lim["reserve"]:
-            transfer.unlink(pst)
+            ops.unlink(pst)
             raise StepError(
                 "DISK_SPACE",
                 f"{pst.name} を閉じた後の空き {ops.free_bytes() / GB:.1f}GB が予備を下回ったため捨てた",
@@ -310,8 +310,24 @@ class _Side:
             )
         bad, deltas = self.check([start, end], pst)
         if bad:
-            transfer.unlink(pst)
-            raise StepError("CHUNK_MISMATCH", f"{pst.name}: " + " / ".join(bad[:5]), final=True)
+            error = StepError(
+                "CHUNK_MISMATCH",
+                f"{pst.name}: " + " / ".join(bad[:5]),
+                final=True,
+                details={"path": str(pst), "operation": "chunk_verify"},
+            )
+            log.error("%s", error)  # 後始末より先に元の原因を残す
+            try:
+                transfer.unlink(pst)  # 待たない。失敗しても元の照合不一致を維持する
+            except OSError as ex:
+                error.details["cleanup_pending"] = True
+                error.details["cleanup_error"] = {
+                    "message": str(ex)[:500],
+                    "errno": ex.errno,
+                    "winerror": getattr(ex, "winerror", None),
+                }
+                log.warning("照合不一致の束を削除できません（次回作成前に削除を再試行）: %s: %s", pst, ex)
+            raise error
         r = {
             "bucket": self.bucket,
             "seq": seq,

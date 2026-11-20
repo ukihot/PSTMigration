@@ -83,6 +83,9 @@ class World:
     def local_sha(self, path: Path) -> str:
         return transfer.sha256_file(path)
 
+    def unlink(self, path: Path) -> None:
+        transfer.unlink(path)
+
     def open_chunk(self, path: Path, first: bool):
         self.opened.append((path.name, first))
         return Writer(self, path)

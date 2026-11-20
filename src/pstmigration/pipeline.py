@@ -116,12 +116,17 @@ def _new_live_generation(entry: dict) -> None:
     entry.update(remote_dir=None, chunks=[], checkpoint=None, generation=entry.get("generation", 1) + 1)
 
 
-def locked_error(path: Path, msg: str) -> StepError:
+def locked_error(path: Path, msg: str, *, details: dict | None = None) -> StepError:
     """PST_LOCKED。どのプロセスが掴んでいるか（Restart Manager）も載せる（設計書 §18.5）。"""
     who = winenv.holders(path)
     if who:
         log.warning("使用中のプロセス %s: %s", path, ", ".join(who))
-    return StepError("PST_LOCKED", f"{msg}: {path}" + (f"（使用中: {', '.join(who)}）" if who else ""), transient=True)
+    return StepError(
+        "PST_LOCKED",
+        f"{msg}: {path}" + (f"（使用中: {', '.join(who)}）" if who else ""),
+        transient=True,
+        details={"path": str(path), "holders": who, **(details or {})},
+    )
 
 
 def wait_released(path: Path, seconds: float, *, readers_ok: bool = False) -> bool:
@@ -139,11 +144,44 @@ def wait_released(path: Path, seconds: float, *, readers_ok: bool = False) -> bo
             if e.winerror in (2, 3):  # ファイルなし・フォルダーなし
                 return True
             if not logged:
-                log.info("ファイルの解放待ち（上限 %.0f 秒）: %s", seconds, path)
+                log.info(
+                    "ファイルの解放待ち（上限 %.0f 秒、readers_ok=%s、WinError=%s）: %s",
+                    seconds,
+                    readers_ok,
+                    e.winerror,
+                    path,
+                )
                 logged = True
             if time.monotonic() > deadline:
                 return False
             time.sleep(2)
+
+
+def local_sha(path: Path, seconds: float) -> str:
+    """封印済み成果物の読取ロックを待つ。失敗したハッシュ状態は捨て、必ず先頭から再計算。"""
+    transfer.seal(path)
+    deadline = time.monotonic() + seconds
+    retries = 0
+    while True:
+        if not wait_released(path, max(0, deadline - time.monotonic()), readers_ok=True):
+            raise locked_error(
+                path,
+                "SHA-256 計算前にファイルを解放しません",
+                details={"operation": "hash_wait", "retry_count": retries},
+            )
+        try:
+            return transfer.sha256_file(path)
+        except OSError as ex:
+            details = {**transfer.read_error_details(ex), "operation": "hash_read", "retry_count": retries}
+            if not isinstance(ex, PermissionError):
+                raise StepError(
+                    "HASH_READ_FAILED", f"SHA-256 計算中に読み取れません: {path}: {ex}", transient=True, details=details
+                ) from ex
+            if time.monotonic() >= deadline:
+                raise locked_error(path, "SHA-256 計算中に読み取れません", details=details) from ex
+            retries += 1
+            log.info("SHA-256 読み取りロックのため先頭から再試行（%d 回目）: %s", retries, path)
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
 
 
 # ---------------------------------------------------------------------------
@@ -288,45 +326,38 @@ class LiveOps:
     def _wait_local(self, path: Path, seconds: float | None = None, *, readers_ok: bool = False) -> None:
         wait = self.cfg.release_wait_sec if seconds is None else seconds
         if not wait_released(path, wait, readers_ok=readers_ok):
-            raise locked_error(path, "他のプロセスがファイルを解放しません")
+            raise locked_error(
+                path,
+                "他のプロセスがファイルを解放しません",
+                details={"operation": "release_wait", "readers_ok": readers_ok},
+            )
 
     def local_sha(self, path: Path) -> str:
-        """封印してから SHA-256 を計算する（§19）。書き込み用に開いているプロセスが手放すのを待つ。
+        return local_sha(path, self.cfg.release_wait_sec)
 
-        確認直後の再ロックは同じ待機期限内で再試行。
-        """
-        transfer.seal(path)
-        deadline = time.monotonic() + self.cfg.release_wait_sec
-        while True:
-            self._wait_local(path, max(0, deadline - time.monotonic()), readers_ok=True)
-            try:
-                return transfer.sha256_file(path)
-            except PermissionError as ex:
-                if time.monotonic() >= deadline:
-                    raise locked_error(path, f"ファイルを読み取れません（{ex}）") from ex
-                log.info("SHA-256 計算時に再ロックされたため再試行: %s", path)
-                time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+    def unlink(self, path: Path) -> None:
+        transfer.unlink(path, wait_sec=self.cfg.release_wait_sec)
 
     def pack(self, pst: Path) -> Path:
         """7z にして 7z t に合格したら束PSTを消す（現行 §6 と同じ手順）。"""
         self._wait_local(pst)
         c, archive = self.cfg, pst.with_suffix(".7z")
-        transfer.unlink(archive)
+        self.unlink(archive)
         args = ["a", "-t7z", "-m0=lzma2", f"-mx={c.sevenzip_level}", f"-mmt={c.sevenzip_threads}", "-y"]
         _run_7z([*args, archive.name, pst.name], pst.parent, "ARCHIVE_FAILED")
         try:
             _run_7z(["t", archive.name], pst.parent, "ARCHIVE_TEST_FAILED")
         except StepError:
-            transfer.unlink(archive)
+            self.unlink(archive)
             raise
-        transfer.unlink(pst)
+        self.unlink(pst)
         return archive
 
     def _nas(self, fn):
         try:
             return fn()
         except OSError as e:
-            raise StepError("NETWORK", str(e), transient=True) from e
+            raise StepError("NETWORK", str(e), transient=True, details=transfer.read_error_details(e)) from e
 
     def remote_exists(self, name: str) -> bool:
         return self._nas(lambda: (self.remote / name).exists())
@@ -761,9 +792,11 @@ class Runner:
             return StepError("OUTLOOK_LOST", repr(ex), transient=True)
         if isinstance(ex, PermissionError):
             # 切り離し直後の Outlook やウイルス対策ソフトがファイルを掴んでいる（共有違反）
-            if ex.filename:
-                return locked_error(Path(ex.filename), repr(ex))
-            return StepError("PST_LOCKED", repr(ex), transient=True)
+            details = transfer.read_error_details(ex)
+            path = ex.filename or details.get("read_path") or details.get("path")
+            if path:
+                return locked_error(Path(path), repr(ex), details=details)
+            return StepError("PST_LOCKED", repr(ex), transient=True, details=details)
         if isinstance(ex, pywintypes.com_error):
             return StepError("OUTLOOK_COM", str(ex), transient=True)
         log.exception("PST %s: 想定外のエラー", e["key"])
@@ -809,9 +842,7 @@ class Runner:
         for o in self._snapshot_outputs(e):
             local = work / o["name"]
             if local.exists():
-                if not wait_released(local, self.cfg.release_wait_sec, readers_ok=True):
-                    raise locked_error(local, "ファイルを解放しません")
-                if local.stat().st_size != o["size"] or transfer.sha256_file(local) != o["sha256"]:
+                if local.stat().st_size != o["size"] or local_sha(local, self.cfg.release_wait_sec) != o["sha256"]:
                     # 元PSTは手元に残っている。成果物だけが（封印前の版で Windows Search 等に）書き換えられたので、
                     # 次のログオフでスナップショットから取り直す。途中まで送った NAS のフォルダーは後で消す（§19）
                     log.warning("PST %s: ローカル成果物が記録と違うため取り直します: %s", e["key"], local)
@@ -829,7 +860,7 @@ class Runner:
                     and transfer.sha256_file(remote) == o["sha256"]
                 )
             except OSError as ex:
-                raise StepError("NETWORK", str(ex), transient=True) from ex
+                raise StepError("NETWORK", str(ex), transient=True, details=transfer.read_error_details(ex)) from ex
             if not valid:
                 raise StepError("ARTIFACT_MISSING", f"検証可能な成果物がありません: {local}", final=True)
 
@@ -858,7 +889,7 @@ class Runner:
                     and transfer.sha256_file(remote) == o["sha256"]
                 )
             except OSError as ex:
-                raise StepError("NETWORK", str(ex), transient=True) from ex
+                raise StepError("NETWORK", str(ex), transient=True, details=transfer.read_error_details(ex)) from ex
             if not valid:
                 raise StepError("ARTIFACT_MISMATCH", f"NAS 成果物が検証記録と違います: {remote}", final=True)
 
@@ -952,11 +983,10 @@ class Runner:
         counts = e.get("counts") or {}
         e["outputs"] = {}
         if counts.get("new", 0):
-            transfer.seal(new_pst)  # 記録した SHA-256 から変わらないように（Windows Search 等。§19）
             e["outputs"]["new_pst"] = {
                 "name": new_pst.name,
                 "size": new_pst.stat().st_size,
-                "sha256": transfer.sha256_file(new_pst),
+                "sha256": local_sha(new_pst, c.release_wait_sec),
             }
             if e["outputs"]["new_pst"]["size"] > c.new_pst_warn_gb * GB:
                 warn(e, "NEW_PST_OVER_LIMIT")
@@ -994,14 +1024,17 @@ class Runner:
             transfer.unlink(archive)
             raise
 
-        transfer.seal(archive)
         pst_size, zip_size = old_pst.stat().st_size, archive.stat().st_size
         e["archive"] = {
             "pst_size": pst_size,
             "size": zip_size,
             "ratio": round(zip_size / pst_size, 4) if pst_size else None,
         }
-        e["outputs"]["old_7z"] = {"name": archive.name, "size": zip_size, "sha256": transfer.sha256_file(archive)}
+        e["outputs"]["old_7z"] = {
+            "name": archive.name,
+            "size": zip_size,
+            "sha256": local_sha(archive, c.release_wait_sec),
+        }
         e["checkpoint"] = "ARCHIVED"
         _add_duration(e, "compress", t0)
         self.st.save()
