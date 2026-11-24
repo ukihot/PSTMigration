@@ -13,6 +13,7 @@ from pstmigration.state import StepError
 log = logging.getLogger(__name__)
 
 GB = 1024**3
+MAX_PART_FILL = 200  # 不一致時に元のメールを開き直す上限（診断用）
 BUCKETS = ("new", "old")
 VERIFIED, BUILT, UPLOADED = "VERIFIED", "BUILT", "UPLOADED"
 SEVENZIP_ROOM = 1.01  # 7z を作るのに要る空き（束PSTの何倍）
@@ -112,11 +113,21 @@ def size_deltas(expected: list[dict], actual: list[dict], need: set[tuple]) -> d
 _FP_FIELDS = ("件名", "配信日時", "送信日時", "クラス", "添付")
 
 
-def _fingerprint_diffs(missing: Counter, extra: Counter) -> list[str]:
+def _part_diff(a: dict | None, b: dict | None) -> str:
+    """本文・添付の部分ごとの要約（hp）の差。どちらかが無ければ空（§21）。"""
+    if not a or not b:
+        return ""
+    diffs = [f"{n} {a[n][0]}→{b[n][0]}B" for n in a if n in b and a[n] != b[n]]
+    return f"（{'・'.join(diffs)}）" if diffs else "（部分は同じ）"
+
+
+def _fingerprint_diffs(missing: Counter, extra: Counter, rows: dict | None = None) -> list[str]:
     """欠落と余計に同じフォルダー＋SearchKey があれば、指紋のどの項目が違うかを示す（診断用）。
 
     件名は値を出さない（log_subject と同じ扱い）。日時・クラス・添付有無は値を出す。
+    rows（照合キー→行）があれば、本文・添付の違いを部分ごと（本文・HTML・RTF・添付の長さ）に示す。
     """
+    rows = rows or {}
     out = []
     for f, k, p, h in missing:
         q = next((x for x in extra if x[:2] == (f, k)), None)
@@ -132,7 +143,8 @@ def _fingerprint_diffs(missing: Counter, extra: Counter) -> list[str]:
                 if x != y
             ]
         if h != q[3]:
-            what.append("本文・添付")
+            hp = _part_diff((rows.get((f, k, p, h)) or {}).get("hp"), (rows.get(q) or {}).get("hp"))
+            what.append("本文・添付" + hp)
         out.append(f"差分 {f} key={k}: {', '.join(what) or '不明'}")
     return out
 
@@ -154,9 +166,10 @@ def mismatches(expected: list[dict], actual: list[dict], need: set[tuple]) -> li
     ]
     want, got = Counter(map(key, expected)), Counter(map(key, actual))
     missing, extra = _pair_subject_only(want - got, got - want)
+    rows = {key(r): r for r in (*expected, *actual) if r.get("hp")}
     return (
         no_hash
-        + _fingerprint_diffs(missing, extra)
+        + _fingerprint_diffs(missing, extra, rows)
         + [f"欠落 {k[0]} key={k[1]} ×{n}" for k, n in missing.items()]
         + [f"余計 {k[0]} key={k[1]} ×{n}" for k, n in extra.items()]
     )
@@ -257,7 +270,22 @@ class _Side:
         """束PSTの中身を計画の範囲と照合する。戻り値: (不一致の説明, サイズ差の分布)。"""
         a, b = r_range
         rows = self.ops.rows(pst, self.need)
-        return mismatches(self.items[a:b], rows, self.need), size_deltas(self.items[a:b], rows, self.need)
+        bad = mismatches(self.items[a:b], rows, self.need)
+        if bad and self._fill_part_hashes(self.items[a:b], rows):
+            bad = mismatches(self.items[a:b], rows, self.need)  # 判定は同じ。説明に部分ごとの差を足す
+        return bad, size_deltas(self.items[a:b], rows, self.need)
+
+    def _fill_part_hashes(self, expected: list[dict], actual: list[dict]) -> bool:
+        """1.2.6 以前の計画には部分ごとの要約が無い。不一致のときだけ、関係する元のメールから取り直す（§21）。"""
+        fill = getattr(self.ops, "part_hashes", None)
+        keys = {(r["f"], r["k"]) for r in actual if r.get("hp")}
+        todo = [r for r in expected if r.get("h") and not r.get("hp") and (r["f"], r["k"]) in keys][:MAX_PART_FILL]
+        for r in todo:
+            try:
+                r["hp"] = fill(r["e"])
+            except Exception as ex:  # 診断用。取れなくても照合結果は変えない
+                log.warning("部分ごとの要約を取れません: %s key=%s: %r", r["f"], r["k"], ex)
+        return bool(fill and todo)
 
     # §16.8 の判定順
     def resume(self, r: dict) -> None:
@@ -314,7 +342,7 @@ class _Side:
                 "CHUNK_MISMATCH",
                 f"{pst.name}: " + " / ".join(bad[:5]),
                 final=True,
-                details={"path": str(pst), "operation": "chunk_verify"},
+                details={"path": str(pst), "operation": "chunk_verify", "mismatches": bad[:30]},
             )
             log.error("%s", error)  # 後始末より先に元の原因を残す
             try:

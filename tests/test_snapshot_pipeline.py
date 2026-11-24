@@ -6,7 +6,7 @@ import json
 import pytest
 
 from pstmigration import config, pipeline, report, transfer
-from pstmigration.state import StepError, new_entry, read_json
+from pstmigration.state import StepError, new_entry, read_json, write_json
 
 
 class Crash(BaseException):
@@ -264,3 +264,74 @@ def test_snapshot_reset_keeps_checkpoint_and_artifacts(archived):
     assert e["checkpoint"] == "ARCHIVED" and work.exists()
     resumed._process(e)
     assert e["status"] == "COMPLETED" and e["generation"] == 1
+
+
+# ---- §21 前回の分割の出力PSTを使い回さない -----------------------------------------------------------
+
+
+class FakeSplitOutlook:
+    """_split が使う Outlook の偽物。出力PSTを開くとき、そのファイルが既にあったかを記録する。"""
+
+    def __init__(self):
+        self.opened = {}
+
+    def mount(self, path, create=False, label=None):
+        self.opened[path.name] = (create, path.exists() and path.stat().st_size > 0)
+        return path.name
+
+    def scan(self, store, cutoff, log_subject=False):
+        rec = {"path": r"\受信トレイ", "kind": "mail", "old": 0, "new": 1, "unmigrated": 0, "non_mail": 0}
+        return {"folders": [{**rec, "near_cutoff": 0, "old_bytes": 0, "new_bytes": 0}], "problems": []}, {}
+
+    def split(self, *a):
+        pass
+
+    def verify(self, *a):
+        return []
+
+    def unmount(self, store):
+        pass
+
+
+@pytest.fixture
+def fresh_split(tmp_path, monkeypatch):
+    monkeypatch.setenv("COMPUTERNAME", "PC1")
+    cfg = config.Config(server_root=str(tmp_path / "nas"), work_dir=str(tmp_path / "work"), release_wait_sec=0)
+    r = pipeline.Runner(cfg, tmp_path / "home")
+    e = new_entry("key1", str(tmp_path / "original.pst"), False)
+    r.st.psts["key1"] = e
+    work = cfg.work_path / "key1"
+    work.mkdir(parents=True)
+    (work / pipeline.SNAPSHOT).write_bytes(b"!BDN" + b"\0" * 4 + b"SM" + (23).to_bytes(2, "little"))
+    stale = work / r.names.new_pst
+    stale.write_bytes(b"previous attempt")  # 前回の COUNT_MISMATCH 後に消せず残った出力PST
+    ol = FakeSplitOutlook()
+    monkeypatch.setattr(r, "_outlook", lambda: ol)
+    return r, e, work, stale, ol
+
+
+def test_fresh_split_deletes_outputs_left_by_previous_attempt(fresh_split):
+    r, e, work, stale, ol = fresh_split
+    assert r._split(e, work)
+    assert ol.opened[r.names.new_pst] == (True, False)  # 空のPSTとして新しく作った（前回分を積み増さない）
+    assert e["checkpoint"] == "SPLIT"
+
+
+def test_fresh_split_stops_if_previous_output_cannot_be_deleted(fresh_split):
+    r, e, work, stale, ol = fresh_split
+    h = transfer.open_exclusive(stale)
+    try:
+        with pytest.raises(StepError) as ex:
+            r._split(e, work)
+    finally:
+        h.Close()
+    assert ex.value.code == "PST_LOCKED" and ex.value.transient
+    assert r.names.new_pst not in ol.opened and stale.read_bytes() == b"previous attempt"
+
+
+def test_resumed_split_keeps_outputs(fresh_split):
+    """scan.json がある＝途中まで移した分割の再開。出力PSTは消さない（件数の検証で確かめる）。"""
+    r, e, work, stale, ol = fresh_split
+    write_json(work / pipeline.SCAN, ol.scan(None, None)[0])
+    assert r._split(e, work)
+    assert ol.opened[r.names.new_pst] == (False, True)

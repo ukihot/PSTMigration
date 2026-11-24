@@ -175,6 +175,20 @@ def digest(parts) -> str:
     return h.hexdigest()
 
 
+PART_NAMES = ("本文", "HTML", "RTF")
+
+
+def part_summary(parts) -> dict:
+    """照合不一致の診断用（§21）：本文・HTML・RTF・添付ごとの長さと短いハッシュ。判定には使わない。
+
+    parts は _parts() の並び（先頭3つは4バイトのタグ付き、残りが添付）。
+    """
+    out = {n: [len(p) - 4, hashlib.sha256(p).hexdigest()[:8]] for n, p in zip(PART_NAMES, parts[:3], strict=False)}
+    rest = parts[3:]
+    out["添付"] = [sum(len(p) for p in rest), digest(rest)[:8]]  # 添付（埋め込みメール含む）の合計バイト
+    return out
+
+
 # ---- MAPI ------------------------------------------------------------------------
 
 TEMP_PREFIX = "PSTMigration-tmp-"
@@ -374,6 +388,11 @@ class MapiStore:
     def digest(self, eid: bytes) -> str:
         return digest(self._parts(self.store.OpenEntry(eid, None, 0)))
 
+    def hashes(self, eid: bytes) -> tuple[str, dict]:
+        """(本文・添付のハッシュ h, 部分ごとの要約 hp)。メールを開くのは1回。"""
+        parts = self._parts(self.store.OpenEntry(eid, None, 0))
+        return digest(parts), part_summary(parts)
+
     def _parts(self, msg) -> list[bytes]:
         import pythoncom
 
@@ -483,7 +502,7 @@ def add_hashes(store: MapiStore, items: list[dict], need: set[tuple]) -> None:
     """SearchKey＋指紋が重複する組のメールにだけ、本文・添付のハッシュ h を付ける（§16.6）。"""
     for i in items:
         if (i["k"], i["p"]) in need:
-            i["h"] = store.digest(bytes.fromhex(i["e"]))
+            i["h"], i["hp"] = store.hashes(bytes.fromhex(i["e"]))
 
 
 class ChunkWriter:
@@ -526,7 +545,7 @@ def read_chunk(pst: Path, need: set[tuple]) -> dict:
             for props in st.rows(st.open(eid)):
                 _, r = _row(path, props)
                 if (r["k"], r["p"]) in need:
-                    r["h"] = st.digest(bytes.fromhex(r["e"]))
+                    r["h"], r["hp"] = st.hashes(bytes.fromhex(r["e"]))
                 rows.append(r)
         del st
         return {"rows": rows, "folders": folders}

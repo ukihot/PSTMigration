@@ -335,6 +335,10 @@ class LiveOps:
     def local_sha(self, path: Path) -> str:
         return local_sha(path, self.cfg.release_wait_sec)
 
+    def part_hashes(self, eid: str) -> dict:
+        """元のメールの本文・HTML・RTF・添付ごとの要約（照合不一致の診断用。§21）。"""
+        return self.source.hashes(bytes.fromhex(eid))[1]
+
     def unlink(self, path: Path) -> None:
         transfer.unlink(path, wait_sec=self.cfg.release_wait_sec)
 
@@ -893,6 +897,21 @@ class Runner:
             if not valid:
                 raise StepError("ARTIFACT_MISMATCH", f"NAS 成果物が検証記録と違います: {remote}", final=True)
 
+    def _drop_stale_outputs(self, paths) -> None:
+        """前回の分割の出力PSTを消す。残したまま開くと、前回分に今回分が積み増される（§21）。
+
+        COUNT_MISMATCH 後の削除がロックで失敗し、取り直したスナップショットの分割で再利用されていた
+        （TYCO230：PST全体 4,680 通に対し 1 フォルダーが 7,369 通）。消せなければ分割しない。
+        """
+        for p in paths:
+            if not p.exists():
+                continue
+            log.warning("前回の分割で残った出力PSTを消してから始めます: %s", p)
+            try:
+                transfer.unlink(p, wait_sec=self.cfg.release_wait_sec)
+            except PermissionError as ex:
+                raise locked_error(p, "前回の出力PSTを消せません", details={"operation": "stale_output_delete"}) from ex
+
     def _split(self, e: dict, work: Path) -> bool:
         """スナップショットの調査・分割・検証（設計書 §5）。"""
         snap = work / SNAPSHOT
@@ -908,6 +927,8 @@ class Runner:
         e["pst_format"] = fmt
 
         old_path, new_path = work / self.names.old_pst, work / self.names.new_pst
+        if not (work / SCAN).exists():  # 新しく分割を始める。残っている出力PSTは前回の残り
+            self._drop_stale_outputs((old_path, new_path))
         existing = sum(p.stat().st_size for p in (old_path, new_path) if p.exists())
         size = snap.stat().st_size
         _check_disk(work, rules.disk_needed(size, self.cfg.disk_factor - 1, self.cfg.disk_reserve_gb) - existing)

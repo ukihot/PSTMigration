@@ -83,7 +83,7 @@ def test_chunk_names_are_deterministic():
 
 def row(f, k, p, h=None):
     """f=フォルダー, k=SearchKey, p=指紋（件名・日時・クラス・添付有無）, h=本文・添付のハッシュ"""
-    return {"f": f, "k": k, "p": p, "h": h}
+    return {"f": f, "k": k, "p": p, "h": h, "s": 1}
 
 
 def test_same_key_different_mail_is_detected_by_fingerprint():
@@ -312,3 +312,57 @@ def test_split_mode(live_split, size_gb, free_gb, mapi_ok, mode):
         reserve_bytes=5 * GB,
     )
     assert got == mode
+
+
+# ---- §21 本文・添付の不一致を部分ごとに示す（判定は変えない） ----------------------------------------
+
+
+def test_part_summary_separates_body_html_rtf_and_attachments():
+    from pstmigration import mapilive
+
+    tag = lambda n, b: n.to_bytes(4, "little") + b  # noqa: E731
+    parts = [tag(1, b"body"), tag(2, b""), tag(3, b"rtf!!"), b"1|a.pdf", b"PDF"]
+    s = mapilive.part_summary(parts)
+    assert [s[n][0] for n in ("本文", "HTML", "RTF", "添付")] == [4, 0, 5, 10]
+    changed = mapilive.part_summary([parts[0], parts[1], tag(3, b"rtf??"), *parts[3:]])
+    assert changed["本文"] == s["本文"] and changed["RTF"] != s["RTF"]
+
+
+def hp(rtf_len):
+    return {"本文": [10, "aa"], "HTML": [0, "bb"], "RTF": [rtf_len, "cc" if rtf_len == 5 else "dd"], "添付": [0, "ee"]}
+
+
+def test_body_mismatch_names_the_differing_part_without_changing_the_verdict():
+    exp = [row("受信", "X", "A", "c1"), row("受信", "X", "A", "c2")]
+    need = chunks.hash_needed(exp)
+    exp[0]["hp"], exp[1]["hp"] = hp(5), hp(5)
+    got = [row("受信", "X", "A", "c3"), row("受信", "X", "A", "c4")]
+    got[0]["hp"], got[1]["hp"] = hp(7), hp(7)
+    out = chunks.mismatches(exp, got, need)
+    assert out and "本文・添付（RTF 5→7B）" in out[0]
+
+
+def test_old_plan_rows_get_part_summaries_from_the_source_only_on_mismatch():
+    """1.2.6 以前の計画（hp なし）。不一致のときだけ元のメールを開いて要約を足す。"""
+    exp = [row("受信", "X", "A", "c1") | {"e": "e1"}, row("受信", "X", "A", "c2") | {"e": "e2"}]
+    need = chunks.hash_needed(exp)
+    opened = []
+
+    class Ops:
+        def __init__(self, got):
+            self.got = got
+
+        def rows(self, path, need):
+            return [dict(r) for r in self.got]
+
+        def part_hashes(self, eid):
+            opened.append(eid)
+            return hp(5)
+
+    def side(got):
+        return chunks._Side("new", exp, [], Ops(got), None, None, "p", need, {}, None)
+
+    assert side([dict(r) for r in exp]).check([0, 2], None)[0] == [] and opened == []
+    bad_rows = [row("受信", "X", "A", "c3") | {"hp": hp(7)}, row("受信", "X", "A", "c4") | {"hp": hp(7)}]
+    bad = side(bad_rows).check([0, 2], None)[0]
+    assert sorted(opened) == ["e1", "e2"] and "RTF 5→7B" in bad[0]

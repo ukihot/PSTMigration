@@ -21,9 +21,9 @@ sz="$(cygpath -w "$SEVENZIP_DIR")"  # PyInstaller には Windows 形式のパス
 uv sync
 uv run ruff check .
 uv run ruff format --check .
-uv run pytest -q
+uv run python -m pytest -q
 
-uv run pyinstaller --noconfirm --clean --onefile --noconsole \
+uv run python -m PyInstaller --noconfirm --clean --onefile --noconsole \
   --name PSTMigration \
   --paths src \
   --hidden-import win32timezone \
@@ -33,6 +33,7 @@ uv run pyinstaller --noconfirm --clean --onefile --noconsole \
   --distpath build/dist --workpath build/work --specpath build \
   src/pstmigration/__main__.py
 
+# 起動用の pyinstaller.exe・pytest.exe に頼らない（ウイルス対策ソフトに消されたことがある。§21）。
 # 32ビット版 Outlook の PC 用（64ビットの EXE からは MAPI を使えない。設計書 §18.6）。
 # PSTMigration.exe が Outlook のビット数を見て、同じフォルダーのこちらに任せる。
 uv python install cpython-3.12-windows-x86-none >/dev/null
@@ -41,7 +42,7 @@ uv venv -q --allow-existing --python "$py32" build/venv32
 uv export --frozen --no-hashes --no-emit-project > build/requirements32.txt
 VIRTUAL_ENV=build/venv32 uv pip install -q -r build/requirements32.txt
 build/venv32/Scripts/python.exe -c "import struct; assert struct.calcsize('P') == 4"
-build/venv32/Scripts/pyinstaller --noconfirm --clean --onefile --noconsole \
+build/venv32/Scripts/python.exe -m PyInstaller --noconfirm --clean --onefile --noconsole \
   --name PSTMigration32 \
   --paths src \
   --hidden-import win32timezone \
