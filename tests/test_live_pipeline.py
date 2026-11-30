@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from pstmigration import chunks, config, mapilive, pipeline, rules
-from pstmigration.state import StepError, new_entry, read_json
+from pstmigration.state import StepError, new_entry, read_json, write_json
 
 GB = 1024**3
 
@@ -24,18 +24,36 @@ class Crash(BaseException):
 
 
 class FakeSource:
-    """元PST。メールは {e, f, k, p, s, bucket}。テスト中に削除・追加できる。"""
+    """元PST。メールは {e, f, k, p, c, s, bucket}（c は本文）。テスト中に削除・追加・本文の変更ができる。
+
+    n0 と n1 は SearchKey＋指紋が同じで本文が違う（ハッシュで区別する組）。全部別々にすると、
+    ハッシュの計算・照合・読み直しが一度も動かないテストになる（§22）。
+    """
 
     def __init__(self, n_new, n_old):
         self.mails = [self.mail(f"n{i}", "new") for i in range(n_new)] + [
             self.mail(f"o{i}", "old") for i in range(n_old)
         ]
+        self.mails[1].update({c: self.mails[0][c] for c in ("k", "p")})
         self.scans = 0
         self.on_copy = None  # コピーのたびに呼ぶ（処理中の変更を模す）
 
     @staticmethod
     def mail(e, bucket, f="\\受信トレイ"):
-        return {"e": e, "f": f, "k": f"K{e}", "p": f"P{e}", "s": 300, "bucket": bucket}
+        p = f"件名{e}|2020-01-01T00:00:00+00:00|2020-01-01T00:00:00+00:00|IPM.Note|0"
+        return {"e": e, "f": f, "k": f"K{e}", "p": p, "c": f"本文{e}", "s": 300, "bucket": bucket}
+
+    def find(self, e):
+        return next(m for m in self.mails if m["e"] == e)
+
+    def add_hashes(self, store, items, need):
+        for i in items:
+            if (i["k"], i["p"]) in need:
+                i["h"] = self.find(i["e"])["c"]
+
+    def reread(self, store, items):
+        eids = {i["e"] for i in items}
+        return [{**m, "h": m["c"]} for m in self.mails if m["e"] in eids]
 
     def scan(self, store, cutoff, log_subject=False):
         self.scans += 1
@@ -70,11 +88,17 @@ class FakeWriter:
         if self.src.on_copy:
             self.src.on_copy()
         d = json.loads(self.pst.read_text())
-        d["rows"] += [{**i, "pad": "x" * i["s"]} for i in items]  # 本物の PST と同じくメールのサイズ分増える
+        # 本物と同じく、計画の行ではなく元PSTの今のメールをコピーする。PST はメールのサイズ分増える
+        d["rows"] += [{**self.src.find(i["e"]), "pad": "x" * i["s"]} for i in items]
         self.pst.write_text(json.dumps(d))
 
     def close(self):
         pass
+
+
+def read_chunk(pst, need):
+    rows = json.loads(pst.read_text())["rows"]
+    return {"rows": [{**r, "h": r["c"] if (r["k"], r["p"]) in need else None} for r in rows], "folders": []}
 
 
 def fake_7z(args, cwd, code):
@@ -92,13 +116,12 @@ def env(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(mapilive, "open_user_store", lambda session, store_id: object())
     monkeypatch.setattr(mapilive, "scan", src.scan)
-    monkeypatch.setattr(mapilive, "add_hashes", lambda store, items, need: None)
+    monkeypatch.setattr(mapilive, "add_hashes", src.add_hashes)
+    monkeypatch.setattr(mapilive, "reread", src.reread)
     monkeypatch.setattr(
         mapilive, "ChunkWriter", lambda pst, source, folders, pause_ms=0: FakeWriter(src, pst, source, folders)
     )
-    monkeypatch.setattr(
-        mapilive, "read_chunk", lambda pst, need: {"rows": json.loads(pst.read_text())["rows"], "folders": []}
-    )
+    monkeypatch.setattr(mapilive, "read_chunk", read_chunk)
     monkeypatch.setattr(pipeline, "_run_7z", fake_7z)
     cfg = config.Config(
         cutoff="2016-02-21T00:00:00+09:00",
@@ -356,7 +379,7 @@ def test_live_hash_retries_if_file_is_locked_again_after_release(env, monkeypatc
     original = pipeline.transfer.sha256_file
     calls = []
 
-    def hash_file(path):
+    def hash_file(path, **_):
         calls.append(path)
         if len(calls) == 1:
             raise PermissionError(13, "locked again")
@@ -508,3 +531,81 @@ def test_reset_after_chunk_level_failure_keeps_plan_and_uploaded_chunks(env, cod
     assert pipeline.reset(tmp / "home", "key1")
     e2 = read_json(tmp / "home" / "state.json", {})["psts"]["key1"]
     assert (e2["status"], e2["remote_dir"], e2["generation"], len(e2["chunks"])) == ("PENDING", remote, 1, 1)
+
+
+# ---- §22：TYCO264 などで FAILED を繰り返した流れ ---------------------------------------
+
+
+@pytest.fixture
+def stale_plan(env, monkeypatch):
+    """1束目を送った後、次の束に入る「ハッシュで区別する組」のハッシュが計画から変わり、CHUNK_MISMATCH で FAILED。
+
+    計画は 1.2.6 以前のもの（hp・twins が無い）。読み直せない（＝読み直しの無い版と同じ）状態で失敗させておく。
+    """
+    r, e, src, tmp = env
+    src.mails = [*src.mails[2:5], *src.mails[:2], *src.mails[5:]]  # 組（n0・n1）を2束目に置く
+
+    def unavailable(*a):
+        raise RuntimeError("読み直しの無い版")
+
+    def change_body():
+        if e.get("chunks"):
+            src.find("n0")["c"] = "計画の後に変わった本文"
+
+    src.on_copy = change_body
+    monkeypatch.setattr(mapilive, "reread", unavailable)
+    r._process_live(e)
+    assert e["status"] == "FAILED" and e["last_error"]["code"] == "CHUNK_MISMATCH"
+    assert [c["status"] for c in e["chunks"]] == ["UPLOADED"]
+    src.on_copy = None
+    plan_path = r.cfg.work_path / "key1" / pipeline.PLAN
+    plan = read_json(plan_path, None)
+    del plan["twins"]
+    write_json(plan_path, plan)
+    r.st.save()
+    reset = tmp / "nas" / "_admin" / "reset.json"
+    write_json(reset, {"before": "2099-01-01T00:00:00+09:00", "targets": ["pc1/key1"]})
+    return r, e, src, reset
+
+
+def reset_and_run(r, reset):
+    r2 = pipeline.Runner(r.cfg, r.home)
+    r2.profile = "Outlook"
+    assert pipeline.apply_resets(r2.st.psts, reset, "PC1") == ["key1"]
+    r2._process_live(r2.st.psts["key1"])
+    return r2.st.psts["key1"]
+
+
+def test_reset_with_old_plan_whose_hash_is_stale_completes_and_keeps_uploaded_chunk(stale_plan, monkeypatch):
+    r, e, src, reset = stale_plan
+    first = e["chunks"][0]
+    monkeypatch.setattr(mapilive, "reread", src.reread)
+    e2 = reset_and_run(r, reset)
+    assert e2["status"] == "COMPLETED", e2["last_error"]
+    assert e2["chunks"][0]["sha256"] == first["sha256"]  # 送り済みの束は作り直さない
+    # 組の相手（n1）は次の束にいる。読み直すのは、この束に入る1通だけ
+    assert [c.get("rehashed") for c in e2["chunks"] if c["bucket"] == "new"] == [None, 1, None]
+    remote = r.cfg.server_path / e2["remote_dir"]
+    sent = [m for c in e2["chunks"] if c["bucket"] == "new" for m in read_chunk(remote / c["name"], set())["rows"]]
+    assert sorted((m["e"], m["c"]) for m in sent) == sorted((m["e"], m["c"]) for m in src.mails if m["bucket"] == "new")
+
+
+def test_reset_does_not_accept_a_mixed_up_copy_even_with_a_stale_plan(stale_plan, monkeypatch):
+    r, e, src, reset = stale_plan
+    monkeypatch.setattr(mapilive, "reread", src.reread)
+    find = src.find
+    monkeypatch.setattr(src, "find", lambda eid: find("n1" if eid == "n0" else eid))  # A・B のつもりが B・B
+    e2 = reset_and_run(r, reset)
+    assert e2["status"] == "FAILED" and e2["last_error"]["code"] == "CHUNK_MISMATCH"
+    assert "読み直しても一致しない" in e2["last_error"]["details"]["mismatches"][0]
+    assert [c["status"] for c in e2["chunks"]] == ["UPLOADED"]
+
+
+def test_new_plan_records_subject_twins_of_the_whole_store(env):
+    """件名だけ違う相手が計画外（日付不明など）にいても、計画に残す。"""
+    r, e, src, tmp = env
+    twin = FakeSource.mail("x0", "unmigrated")
+    twin.update(k="Kn3", p=src.find("n3")["p"].replace("件名n3", "編集した件名"))
+    src.mails.append(twin)
+    plan = r._live_plan(e, r.cfg.work_path / "key1", None, r.cfg.cutoff_utc)
+    assert ["Kn3", src.find("n3")["p"].split("|", 1)[1]] in plan["twins"]

@@ -186,22 +186,16 @@ def test_nas_verify_error_records_read_offset_separately_and_does_not_guess_wine
     src.write_bytes(content)
     expected = transfer.sha256_file(src)
     monkeypatch.setattr(transfer, "CHUNK", 1024)
+    monkeypatch.setattr(transfer, "NAS_RETRY_WAITS", (0, 0))  # 開き直しても同じ位置で失敗し続ける
     real_open = builtins.open
 
     class BrokenRead:
         def __init__(self, file):
             self.file = file
-            self.calls = 0
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            self.file.close()
+            self.seek, self.close = file.seek, file.close
 
         def read(self, size):
-            self.calls += 1
-            if self.calls == 2:
+            if self.file.tell() == 1024:
                 raise OSError(22, "Invalid argument")
             return self.file.read(size)
 
@@ -216,7 +210,7 @@ def test_nas_verify_error_records_read_offset_separately_and_does_not_guess_wine
     diag = exc.value.details
     assert exc.value.code == "NETWORK"
     assert (diag["stage"], diag["offset"], diag["verify_read_offset"]) == ("verify", 0, 1024)
-    assert diag["read_block_size"] == 1024 and diag["errno"] == 22
+    assert diag["read_block_size"] == 1024 and diag["errno"] == 22 and diag["retry_count"] == 2
     assert diag["winerror"] is None and diag["winerror_source"] == "unavailable"
     assert diag["read_path"] == str(dst.with_name(dst.name + ".partial"))
     assert not dst.exists() and dst.with_name(dst.name + ".partial").read_bytes() == content

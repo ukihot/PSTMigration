@@ -1,12 +1,13 @@
 """ライブ分割方式の束管理（設計書 §16）。Outlook 不要。"""
 
 from collections import Counter
+from datetime import UTC, datetime
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import event, given, settings
 from hypothesis import strategies as st
 
-from pstmigration import chunks
+from pstmigration import chunks, mapilive
 
 GB = 1024**3
 
@@ -122,13 +123,24 @@ def test_wrong_folder_missing_and_extra_are_detected():
     assert not chunks.mismatches(expected, expected, need)
 
 
+def real_fp(subject, day=1, mclass="IPM.Note", att=False):
+    """本番の mapilive.fingerprint で作った指紋。"A" のような省略形だと、件名の許容（§19）が一度も動かない（§22）。"""
+    t = datetime(2020, 1, day, tzinfo=UTC)
+    return mapilive.fingerprint(subject, t, t, mclass, att)
+
+
 # 衝突しやすいよう、値の種類を少なくする
 _mail = st.tuples(
     st.sampled_from(["受信", "送信"]),  # フォルダー
     st.sampled_from(["X", "Y"]),  # SearchKey（別のメールでも同じ値になりうる）
-    st.sampled_from(["A", "B"]),  # 指紋
+    st.builds(real_fp, st.sampled_from(["A", "B", "A|B", ""]), st.integers(1, 2), att=st.booleans()),  # 指紋
     st.sampled_from(["c1", "c2", "c3"]),  # 本文・添付の中身
 )
+
+
+def retitle(m, subject="書き換わった件名"):
+    f, k, p, c = m
+    return f, k, "|".join([subject, *p.rsplit("|", 4)[1:]]), c
 
 
 @st.composite
@@ -140,7 +152,7 @@ def _copy_case(draw):
     end = draw(st.integers(start + 1, len(planned)))
     copied = list(planned[start:end])
     for _ in range(draw(st.integers(0, 3))):  # CopyMessages の取り違え・欠落・重複・別フォルダー
-        op = draw(st.sampled_from(["drop", "dup", "replace", "move"]))
+        op = draw(st.sampled_from(["drop", "dup", "replace", "move", "retitle"]))
         if not copied and op != "replace":
             continue
         i = draw(st.integers(0, max(0, len(copied) - 1)))
@@ -151,6 +163,8 @@ def _copy_case(draw):
         elif op == "replace":
             m = draw(st.sampled_from(source))  # コピーできるのは元にあるメールだけ
             copied[i : i + 1] = [m]
+        elif op == "retitle":  # 件名の表現だけが変わる（正しいコピーでも起きる。§19）
+            copied[i] = retitle(copied[i])
         else:
             f, k, p, c = copied[i]
             copied[i] = ("送信" if f == "受信" else "受信", k, p, c)
@@ -177,6 +191,13 @@ def test_subject_only_difference_is_the_same_mail_unless_hash_is_needed():
     exp = [row("受信", "X", fp("a"), "c1"), row("受信", "X", fp("a"), "c2")]
     need = chunks.hash_needed(exp)
     assert chunks.mismatches(exp, [row("受信", "X", fp("a"), "c1"), row("受信", "X", fp("b"))], need)
+    # 件名だけが違う2通（複製して件名を編集）：A・B のつもりの A・A も、両方の件名が変わったものも見逃さない
+    ab = [row("受信", "X", fp("A")), row("受信", "X", fp("B"))]
+    assert chunks.mismatches(ab, [ab[0], ab[0]], chunks.hash_needed(ab))
+    assert chunks.mismatches(ab, [row("受信", "X", fp("C"))] * 2, chunks.hash_needed(ab))
+    assert chunks.hash_needed(ab) == {("X", fp("A")), ("X", fp("B"))}  # 本文のハッシュでも区別する（§22.3）
+    # 相手が束の外（別の束・計画外）にいるとき：元ストア全体の twins で見つける
+    assert chunks.mismatches(ab[:1], ab[1:], set(), chunks.subject_twins(ab))
     # 1通だけ件名が変わり、もう1通は欠落 → 欠落は残る
     two = [row("受信", "X", fp("a")), row("受信", "X", fp("a"))]
     assert chunks.mismatches(two, [row("受信", "X", fp("b"))], chunks.hash_needed(two))
@@ -184,9 +205,11 @@ def test_subject_only_difference_is_the_same_mail_unless_hash_is_needed():
 
 def test_missing_required_hash_fails():
     """ハッシュが要る組で、期待側・束側ともハッシュが無い行は一致にしない。"""
-    r = {"f": "Inbox", "k": "KEY-001", "p": ("subject", "date")}
-    need = {("KEY-001", ("subject", "date"))}
+    r = {"f": "Inbox", "k": "KEY-001", "p": real_fp("subject")}
+    need = {(r["k"], r["p"])}
     assert chunks.mismatches([r], [r], need)
+    out = chunks.mismatches([r | {"h": None, "hp": {"エラー": "0x80040115"}}], [r | {"h": "c1"}], need)
+    assert out[0] == "ハッシュ未取得（期待） Inbox key=KEY-001 0x80040115"
 
 
 @settings(max_examples=2000)
@@ -194,13 +217,20 @@ def test_missing_required_hash_fails():
 def test_verification_agrees_with_true_identity(case, data):
     """オラクル：メールの本当の中身（フォルダー・SearchKey・指紋・本文）の多重集合が一致し、
     かつハッシュが必要な行のハッシュが1つも欠けていないときだけ合格。
+    件名だけの違いは、元ストア全体で「SearchKey＋件名以外の指紋」が1通だけのメールに限って許す。
 
     照合関数は「フォルダー＋SearchKey＋指紋」の多重集合を使い、それでも重複する組だけ本文ハッシュを使う。
     中身が違うのに合格する（見逃し）も、中身が同じなのに不合格になる（誤検出）も無いこと。
     ハッシュの計算に失敗した行（h が欠けた行）があれば、中身が同じでも合格にしないこと。
     """
     source, expected, copied = case
-    need = chunks.hash_needed([row(f, k, p) for f, k, p, _ in source])  # 元ストアの全行から決める
+    all_rows = [row(f, k, p) for f, k, p, _ in source]
+    need, twins = chunks.hash_needed(all_rows), chunks.subject_twins(all_rows)  # 元ストアの全行から決める
+    rest = Counter((k, tuple(p.rsplit("|", 4)[1:])) for _, k, p, _ in source)
+
+    def identity(m):
+        return retitle(m, "*") if rest[(m[1], tuple(m[2].rsplit("|", 4)[1:]))] == 1 else m
+
     lost = set()  # ハッシュの計算に失敗した行（期待側・実測側の位置）
 
     def as_rows(mails, side):  # ハッシュは必要な組の分だけ計算される（実装でも同じ）。ときどき失敗する
@@ -214,8 +244,9 @@ def test_verification_agrees_with_true_identity(case, data):
         return out
 
     exp_rows, got_rows = as_rows(expected, "exp"), as_rows(copied, "got")
-    truth_ok = Counter(expected) == Counter(copied) and not lost
-    assert (chunks.mismatches(exp_rows, got_rows, need) == []) == truth_ok
+    same = Counter(map(identity, expected)) == Counter(map(identity, copied))
+    event(f"一致={same} 件名だけ違う={same and Counter(expected) != Counter(copied)} ハッシュ欠落={bool(lost)}")
+    assert (chunks.mismatches(exp_rows, got_rows, need, twins) == []) == (same and not lost)
 
 
 # ---- 設定の検証（§16.11 の追加項目）。0 だと束のコピーが進まず無限ループになる ----------------
@@ -318,8 +349,6 @@ def test_split_mode(live_split, size_gb, free_gb, mapi_ok, mode):
 
 
 def test_part_summary_separates_body_html_rtf_and_attachments():
-    from pstmigration import mapilive
-
     tag = lambda n, b: n.to_bytes(4, "little") + b  # noqa: E731
     parts = [tag(1, b"body"), tag(2, b""), tag(3, b"rtf!!"), b"1|a.pdf", b"PDF"]
     s = mapilive.part_summary(parts)
@@ -342,27 +371,19 @@ def test_body_mismatch_names_the_differing_part_without_changing_the_verdict():
     assert out and "本文・添付（RTF 5→7B）" in out[0]
 
 
-def test_old_plan_rows_get_part_summaries_from_the_source_only_on_mismatch():
-    """1.2.6 以前の計画（hp なし）。不一致のときだけ元のメールを開いて要約を足す。"""
-    exp = [row("受信", "X", "A", "c1") | {"e": "e1"}, row("受信", "X", "A", "c2") | {"e": "e2"}]
-    need = chunks.hash_needed(exp)
-    opened = []
+def test_persistent_body_mismatch_is_explained_against_the_current_source(tmp_path):
+    """読み直しても一致しないときの説明は、計画時ではなく元の今の中身との差を示す（古い hp と比べない）。"""
+    exp = [row("受信", "X", "A", c) | {"e": e, "hp": hp(99)} for e, c in (("e1", "c1"), ("e2", "c2"))]
+    got = [row("受信", "X", "A", c) | {"hp": hp(7)} for c in ("c3", "c4")]
 
     class Ops:
-        def __init__(self, got):
-            self.got = got
-
         def rows(self, path, need):
-            return [dict(r) for r in self.got]
+            return got
 
-        def part_hashes(self, eid):
-            opened.append(eid)
-            return hp(5)
+        def reread(self, items):
+            return [i | {"hp": hp(5)} for i in items]
 
-    def side(got):
-        return chunks._Side("new", exp, [], Ops(got), None, None, "p", need, {}, None)
-
-    assert side([dict(r) for r in exp]).check([0, 2], None)[0] == [] and opened == []
-    bad_rows = [row("受信", "X", "A", "c3") | {"hp": hp(7)}, row("受信", "X", "A", "c4") | {"hp": hp(7)}]
-    bad = side(bad_rows).check([0, 2], None)[0]
-    assert sorted(opened) == ["e1", "e2"] and "RTF 5→7B" in bad[0]
+    side = chunks._Side("new", exp, [], Ops(), None, None, "p", chunks.hash_needed(exp), set(), {}, None)
+    bad, info = side.check([0, 2], None)
+    assert bad[0] == "元のメール 2 通を読み直しても一致しない" and "本文・添付（RTF 5→7B）" in bad[1]
+    assert "rehashed" not in info

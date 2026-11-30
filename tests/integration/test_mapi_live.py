@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("PSTM_INTEGRATION") != "1", reaso
 pythoncom = pytest.importorskip("pythoncom")
 pywintypes = pytest.importorskip("pywintypes")
 
-from pstmigration import chunks, config, mapilive, transfer  # noqa: E402
+from pstmigration import chunks, config, mapilive, pipeline, transfer  # noqa: E402
 
 CUTOFF = config.Config(cutoff="2016-02-21T00:00:00+09:00").cutoff_utc
 BEFORE = datetime(2016, 2, 20, 14, 59, 59, tzinfo=UTC)  # JST 2016-02-20 23:59:59
@@ -198,6 +198,93 @@ def test_wrong_copy_is_detected_by_hash(source, mapi_env):
         del src
         tp.close()
     assert chunks.mismatches(dups, mapilive.read_chunk(chunk, need)["rows"], need)
+
+
+@pytest.mark.parametrize("stale, wrong", [("古い", False), (None, False), ("古い", True)])
+def test_stale_plan_hash_is_resolved_from_the_real_source_but_wrong_copy_is_not(source, mapi_env, stale, wrong):
+    """§22：計画のハッシュが古い・無いときは元を読み直して合格。取り違えは読み直しても不合格。"""
+    tp, src = open_source(source)
+    chunk = mapi_env / "new_mail_from_20160221_PC_001.pst"
+    ops = None
+    try:
+        s = mapilive.scan(src, CUTOFF)
+        need = chunks.hash_needed(s["all_rows"])
+        dups = [i for i in s["items"]["new"] if (i["k"], i["p"]) in need]
+        mapilive.add_hashes(src, dups, need)
+        dups[0]["h"] = stale
+        w = mapilive.ChunkWriter(chunk, src, None)
+        w.copy([dups[0], dups[0] if wrong else dups[1]])
+        w.close()
+        ops = pipeline.LiveOps(config.Config(release_wait_sec=30), src, mapi_env, mapi_env, [])
+        twins = chunks.subject_twins(s["all_rows"])
+        side = chunks._Side("new", dups, [], ops, None, mapi_env, "p", need, twins, {}, None)
+        bad, info = side.check([0, 2], chunk)
+        assert bool(bad) is wrong, bad
+        assert info.get("rehashed") == (None if wrong else 2)
+    finally:
+        del src, ops
+        tp.close()
+
+
+def test_every_kind_of_mail_can_be_hashed_and_keeps_its_hash_when_copied(mapi_env):
+    """値の無いプロパティを読み取り失敗と取り違えると、正しいコピーまで不一致になる（§22.2）。"""
+    from win32comext.mapi import mapi
+
+    create = mapi.MAPI_MODIFY | mapi.MAPI_CREATE
+
+    def attach(m, method, data=None, embedded=False):
+        _, a = m.CreateAttach(None, 0)
+        a.SetProps([(PR_ATTACH_METHOD, method), (PR_ATTACH_LONG_FILENAME_W, "添付.bin")])
+        if data is not None:
+            s = a.OpenProperty(PR_ATTACH_DATA_BIN, pythoncom.IID_IStream, 0, create)
+            s.Write(data)
+            s.Commit(0)
+        if embedded:
+            inner = a.OpenProperty(mapilive.PR_ATTACH_DATA_OBJ, mapi.IID_IMessage, 0, create)
+            inner.SetProps([(mapilive.PR_MESSAGE_CLASS, "IPM.Note"), (PR_BODY_W, "中のメール")])
+            inner.SaveChanges(0)
+        a.SaveChanges(0)
+
+    kinds = {
+        "本文なし": lambda m: None,
+        "HTMLだけ": lambda m: m.SetProps([(mapilive.PR_HTML, b"<html><body>HTML</body></html>")]),
+        "長い本文": lambda m: m.SetProps([(PR_BODY_W, "長" * 100_000)]),
+        "ファイル添付": lambda m: attach(m, 1, os.urandom(200_000)),
+        "空の添付": lambda m: attach(m, 1, b""),
+        "中身の無い添付": lambda m: attach(m, 0),
+        "リンク添付": lambda m: attach(m, 4),
+        "OLE添付（中身なし）": lambda m: attach(m, 6),
+        "メールを添付": lambda m: attach(m, mapilive.ATTACH_EMBEDDED_MSG, embedded=True),
+    }
+    path, chunk = mapi_env / "kinds.pst", mapi_env / "copy.pst"
+    tp = mapilive.TempProfile(path, create=True)
+    try:
+        w = tp.open_store(writable=True)
+        f = w.ensure_folder("\\受信トレイ", "IPF.Note")
+        for subject, fill in kinds.items():
+            m = f.CreateMessage(None, 0)
+            props = [(mapilive.PR_MESSAGE_CLASS, "IPM.Note"), (mapilive.PR_SUBJECT, subject)]
+            m.SetProps([*props, (mapilive.PR_DELIVERY_TIME, pywintypes.Time(AFTER)), (mapilive.PR_HEADERS, "R")])
+            fill(m)
+            m.SaveChanges(0)
+            del m
+        del w, f
+    finally:
+        tp.close()
+    tp, src = open_source(path)
+    try:
+        items = mapilive.scan(src, CUTOFF)["items"]["new"]
+        need = {(i["k"], i["p"]) for i in items}
+        mapilive.add_hashes(src, items, need)
+        failed = {i["p"].split("|")[0]: i["hp"] for i in items if i["h"] is None}
+        assert not failed and len(items) == len(kinds)
+        w = mapilive.ChunkWriter(chunk, src, None)
+        w.copy(items)
+        w.close()
+    finally:
+        del src
+        tp.close()
+    assert chunks.mismatches(items, mapilive.read_chunk(chunk, need)["rows"], need) == []
 
 
 def test_leftover_temp_profiles_are_cleaned_up(mapi_env):

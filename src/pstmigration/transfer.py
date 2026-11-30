@@ -28,6 +28,8 @@ log = logging.getLogger(__name__)
 CHUNK = 4 * 1024 * 1024
 RESUME_BACKOFF = 64 * 1024 * 1024  # 再開時に捨てる .partial の末尾
 ERROR_SESSION_CREDENTIAL_CONFLICT = 1219
+# NAS の読み取りが切れたとき、開き直して続きから読むまでの待ち（秒）。読めたら最初の待ちに戻す（§22）
+NAS_RETRY_WAITS = (5, 15, 30, 60, 120)
 
 # Python の read() は WinError を errno に変換して落とすことがある。
 # 同じスレッドの UCRT 値を I/O 直前に消し、失敗直後（close・ログ出力より前）に取得する。
@@ -40,7 +42,7 @@ _crt._get_doserrno.argtypes = [ctypes.POINTER(ctypes.c_ulong)]
 _crt._get_doserrno.restype = ctypes.c_int
 
 
-def _hash_error(ex: OSError, path: Path, operation: str, offset: int) -> None:
+def _hash_error(ex: OSError, path: Path, operation: str, offset: int, retries: int) -> None:
     native = ctypes.c_ulong()
     got_native = _crt._get_doserrno(ctypes.byref(native)) == 0
     winerror = getattr(ex, "winerror", None)
@@ -55,7 +57,7 @@ def _hash_error(ex: OSError, path: Path, operation: str, offset: int) -> None:
         "errno": ex.errno,
         "winerror": winerror,
         "winerror_source": source,
-        "retry_count": 0,
+        "retry_count": retries,
     }
     log.warning("SHA-256 読み取り失敗: %s", ex.io_details)
 
@@ -84,28 +86,50 @@ def connect(server_root: str, user: str, password: str) -> bool:
         return False
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    offset = 0
-    _crt._set_doserrno(0)
+def sha256_file(path: Path, *, retry_waits: tuple[float, ...] = ()) -> str:
+    """retry_waits を渡すと（NAS 用）、読み取りが途中で切れても開き直して続きから計算する。
+
+    途中で中身が変わっても、つなぎ合わせた全体のハッシュが記録と一致しない限り合格にならない。
+    最初に開けないときとアクセス拒否は、待たずにそのまま失敗する。
+    """
+    h, offset = hashlib.sha256(), 0
+    f, opened, retries, stuck = None, False, 0, 0  # stuck：続きを読めないまま失敗した回数
     try:
-        f = open(path, "rb")  # noqa: SIM115 -- open の失敗直後に CRT エラーを取得する
-    except OSError as ex:
-        _hash_error(ex, path, "open", offset)
-        raise
-    with f:
         while True:
+            operation = "open"
             _crt._set_doserrno(0)
             try:
+                if f is None:
+                    f = open(path, "rb")  # noqa: SIM115 -- open の失敗直後に CRT エラーを取得する
+                    opened = True
+                    f.seek(offset)
+                    _crt._set_doserrno(0)
+                operation = "read"
                 chunk = f.read(CHUNK)
             except OSError as ex:
-                _hash_error(ex, path, "read", offset)
-                raise
+                _hash_error(ex, path, operation, offset, retries)
+                if not opened or isinstance(ex, PermissionError) or stuck >= len(retry_waits):
+                    raise
+                if f is not None:
+                    with contextlib.suppress(OSError):  # 切れた接続のハンドルは閉じられないことがある
+                        f.close()
+                    f = None
+                log.info("%.0f 秒後に %d バイト目から読み直します: %s", retry_waits[stuck], offset, path)
+                time.sleep(retry_waits[stuck])
+                retries, stuck = retries + 1, stuck + 1
+                continue
+            stuck = 0
             if not chunk:
-                break
+                return h.hexdigest()
             h.update(chunk)
             offset += len(chunk)
-    return h.hexdigest()
+    finally:
+        if f is not None:
+            f.close()
+
+
+def sha256_nas(path: Path) -> str:
+    return sha256_file(path, retry_waits=NAS_RETRY_WAITS)
 
 
 def open_exclusive(path: Path, *, readers_ok: bool = False):
@@ -210,7 +234,7 @@ def upload(src: Path, dst: Path, sha256: str, max_mbps: float, *, overwrite: boo
             part.unlink(missing_ok=True)  # 前回の残りは中身が違うので続きからにしない
         elif dst.exists():
             diag["stage"] = "verify_existing"
-            if sha256_file(dst) == sha256:
+            if sha256_nas(dst) == sha256:
                 log.info("転送済み: %s", dst)
                 return
             raise StepError("REMOTE_CONFLICT", f"同名で内容の異なるファイルがあります: {dst}", final=True)
@@ -242,7 +266,7 @@ def upload(src: Path, dst: Path, sha256: str, max_mbps: float, *, overwrite: boo
                         time.sleep(ahead)
 
         diag["stage"] = "verify"
-        remote_sha = sha256_file(part)
+        remote_sha = sha256_nas(part)
         if remote_sha != sha256:
             remote_size = part.stat().st_size
             try:

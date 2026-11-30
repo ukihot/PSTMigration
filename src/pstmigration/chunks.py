@@ -13,7 +13,6 @@ from pstmigration.state import StepError
 log = logging.getLogger(__name__)
 
 GB = 1024**3
-MAX_PART_FILL = 200  # 不一致時に元のメールを開き直す上限（診断用）
 BUCKETS = ("new", "old")
 VERIFIED, BUILT, UPLOADED = "VERIFIED", "BUILT", "UPLOADED"
 SEVENZIP_ROOM = 1.01  # 7z を作るのに要る空き（束PSTの何倍）
@@ -80,12 +79,29 @@ def _start(r: dict) -> int:
 
 
 def hash_needed(source_rows: list[dict]) -> set[tuple]:
-    """元ストアの全行（全フォルダー・計画外も含む）で「SearchKey＋指紋」が重複する組。本文・添付のハッシュで区別する。
+    """本文・添付のハッシュで区別する組（SearchKey＋指紋）。元ストアの全行（全フォルダー・計画外も含む）から求める。
 
+    指紋が完全に同じ組だけでなく、件名だけが違うメールがある組（subject_twins）も入れる。計画の後に件名が
+    編集されて同じ指紋になると、指紋だけでは取り違えを見つけられないため（§22.3）。
     フォルダーは見ない。PST の EntryID はストア全体で一意で、別フォルダーのメールも計画したフォルダーへ
     コピーされうるため（取り違えの相手はどのフォルダーからでも来る）。
     """
-    counts = Counter((r["k"], r["p"]) for r in source_rows)
+    twins = subject_twins(source_rows)
+    return {(r["k"], r["p"]) for r in source_rows if _twin_key(r["k"], r["p"]) in twins}
+
+
+def _twin_key(k: str, p: str) -> tuple[str, str]:
+    """SearchKey＋件名以外の指紋。件名に | が入っていても、後ろの4項目で切る。"""
+    return k, "|".join(p.rsplit("|", len(_FP_FIELDS) - 1)[1:])
+
+
+def subject_twins(source_rows: list[dict]) -> set[tuple]:
+    """「SearchKey＋件名以外の指紋」が同じメールが2通以上ある組。件名だけの違いを許してはいけない（§22）。
+
+    メールを複製して件名を編集すると、SearchKey・日時・クラスは同じまま件名だけが違うメールになる。
+    この組で件名の違いを許すと、「A・B のつもりが A・A」の A を B とみなして見逃す。
+    """
+    counts = Counter(_twin_key(r["k"], r["p"]) for r in source_rows)
     return {i for i, n in counts.items() if n > 1}
 
 
@@ -115,7 +131,7 @@ _FP_FIELDS = ("件名", "配信日時", "送信日時", "クラス", "添付")
 
 def _part_diff(a: dict | None, b: dict | None) -> str:
     """本文・添付の部分ごとの要約（hp）の差。どちらかが無ければ空（§21）。"""
-    if not a or not b:
+    if not a or not b or "エラー" in a or "エラー" in b:
         return ""
     diffs = [f"{n} {a[n][0]}→{b[n][0]}B" for n in a if n in b and a[n] != b[n]]
     return f"（{'・'.join(diffs)}）" if diffs else "（部分は同じ）"
@@ -149,23 +165,29 @@ def _fingerprint_diffs(missing: Counter, extra: Counter, rows: dict | None = Non
     return out
 
 
-def mismatches(expected: list[dict], actual: list[dict], need: set[tuple]) -> list[str]:
+def mismatches(
+    expected: list[dict], actual: list[dict], need: set[tuple], twins: set[tuple] | None = None
+) -> list[str]:
     """期待した行と束の中の行の「フォルダー＋SearchKey＋指紋（＋必要ならハッシュ）」の多重集合の差。空なら一致。
 
     ハッシュが要る組でハッシュが無い行は一致しない扱い（計算できなかったものを合格にしない）。
+    twins（subject_twins）の組には、件名だけの違いを許さない。省略時は expected から求める
+    （取り違えの相手は束の外にもいるため、束の照合では必ず元ストア全体から求めたものを渡す）。
     """
+    if twins is None:
+        twins = subject_twins(expected)
 
     def key(r: dict) -> tuple:
         return _match_key(r, need)
 
     no_hash = [
-        f"ハッシュ未取得（{side}） {r['f']} key={r['k']}"
+        f"ハッシュ未取得（{side}） {r['f']} key={r['k']} {(r.get('hp') or {}).get('エラー', '')}".rstrip()
         for side, rows in (("期待", expected), ("束", actual))
         for r in rows
         if (r["k"], r["p"]) in need and r.get("h") is None
     ]
     want, got = Counter(map(key, expected)), Counter(map(key, actual))
-    missing, extra = _pair_subject_only(want - got, got - want)
+    missing, extra = _pair_subject_only(want - got, got - want, twins)
     rows = {key(r): r for r in (*expected, *actual) if r.get("hp")}
     return (
         no_hash
@@ -175,18 +197,19 @@ def mismatches(expected: list[dict], actual: list[dict], need: set[tuple]) -> li
     )
 
 
-def _pair_subject_only(missing: Counter, extra: Counter) -> tuple[Counter, Counter]:
-    """件名だけが違う欠落と余計を、同じメールとして打ち消す（設計書 §19）。
+def _pair_subject_only(missing: Counter, extra: Counter, twins: set[tuple]) -> tuple[Counter, Counter]:
+    """件名だけが違う欠落と余計を、同じメールとして打ち消す（設計書 §19、§22）。
 
     CopyMessages で件名（PR_SUBJECT）の表現が変わるメールが実在する（別の日に同じ key で再発）。
     フォルダー・SearchKey・配信日時・送信日時・クラス・添付有無がすべて同じで、どちらも本文ハッシュでの区別が
     要らない組（h が無い）に限る。ハッシュが要る組（同じ SearchKey＋指紋が複数）は従来どおり不一致にする。
+    件名以外が同じメールが元ストアに複数ある組（twins）も、どれのコピーか決められないので不一致にする。
     """
     missing, extra = Counter(missing), Counter(extra)
     for m in list(missing):
         f, k, p, h = m
         a = p.rsplit("|", 4)
-        if h is not None or len(a) != len(_FP_FIELDS):
+        if h is not None or len(a) != len(_FP_FIELDS) or _twin_key(k, p) in twins:
             continue
         for x in list(extra):
             b = x[2].rsplit("|", 4)
@@ -200,12 +223,21 @@ def _pair_subject_only(missing: Counter, extra: Counter) -> tuple[Counter, Count
     return +missing, +extra
 
 
+def _groups_to_reread(expected: list[dict], actual: list[dict], need: set[tuple]) -> set[tuple]:
+    """ハッシュで区別する組（SearchKey＋指紋）のうち、照合が合わない・ハッシュが無い組。"""
+    want = Counter(_match_key(r, need) for r in expected)
+    got = Counter(_match_key(r, need) for r in actual)
+    bad = {(k, p) for _, k, p, _ in (want - got) + (got - want)}
+    return need & (bad | {(r["k"], r["p"]) for r in (*expected, *actual) if r.get("h") is None})
+
+
 # ---- 束の作成・転送・再開（§16.5、§16.8） ------------------------------------------
 #
 # ops は次を持つオブジェクト（本番は MAPI・7z・NAS、テストは偽物）:
 #   free_bytes() / file_size(path) / open_chunk(path, first) -> writer(.copy(items), .close())
 #     first は各側の最初の束（_001）。空フォルダーを含む全階層をそこに作る
 #   rows(path, need) -> 束の中の行 / pack(pst) -> 7z（7z t 合格後に pst を消す）
+#   reread(items) -> 計画の行のうち今も元PSTにあるメールの、今の行（ハッシュ付き。§22）
 #   local_sha(path) / unlink(path) -> ロックの解放を待ってハッシュ計算・削除
 #   remote_exists(name) / remote_sha(name) / remote_delete(name)（正式名と .partial）/ upload(local, name, sha)
 # limits は bytes: max / min / reserve、比率: factor / plan_factor、1回のコピー: batch（bytes）/ batch_items
@@ -221,6 +253,7 @@ def run_bucket(
     work: Path,
     prefix: str,
     need: set[tuple],
+    twins: set[tuple],
     limits: dict,
     on_uploaded: Callable[[dict], None] | None = None,
 ) -> None:
@@ -230,7 +263,7 @@ def run_bucket(
     中断後は、その束を §16.8 の判定順で再開する。
     on_uploaded は束を UPLOADED として保存した後に呼ぶ（元PSTの変更検知。例外を投げれば以降を止める）。
     """
-    side = _Side(bucket, items, records, ops, save, work, prefix, need, limits, on_uploaded)
+    side = _Side(bucket, items, records, ops, save, work, prefix, need, twins, limits, on_uploaded)
     for r in side.mine():
         if r["status"] == UPLOADED:
             side.remove_local(r)  # 前回、ローカルを消す前に落ちた分
@@ -248,9 +281,9 @@ def run_bucket(
 
 
 class _Side:
-    def __init__(self, bucket, items, records, ops, save, work, prefix, need, limits, on_uploaded):
+    def __init__(self, bucket, items, records, ops, save, work, prefix, need, twins, limits, on_uploaded):
         self.bucket, self.items, self.records, self.ops, self.save = bucket, items, records, ops, save
-        self.work, self.prefix, self.need, self.limits = work, prefix, need, limits
+        self.work, self.prefix, self.need, self.twins, self.limits = work, prefix, need, twins, limits
         self.on_uploaded = on_uploaded
 
     def mine(self) -> list[dict]:
@@ -267,25 +300,46 @@ class _Side:
             self.ops.unlink(p)  # 消せなければ束の記録を維持。未検証ファイルを再利用しない
 
     def check(self, r_range: list[int], pst: Path) -> tuple[list[str], dict]:
-        """束PSTの中身を計画の範囲と照合する。戻り値: (不一致の説明, サイズ差の分布)。"""
+        """束PSTの中身を計画の範囲と照合する。戻り値: (不一致の説明, 束の記録に足す情報)。"""
         a, b = r_range
+        items, info = self.items[a:b], {}
         rows = self.ops.rows(pst, self.need)
-        bad = mismatches(self.items[a:b], rows, self.need)
-        if bad and self._fill_part_hashes(self.items[a:b], rows):
-            bad = mismatches(self.items[a:b], rows, self.need)  # 判定は同じ。説明に部分ごとの差を足す
-        return bad, size_deltas(self.items[a:b], rows, self.need)
+        bad = mismatches(items, rows, self.need, self.twins)
+        if bad and (todo := self._to_reread(items, rows)):
+            current, problem = self._reread(todo)
+            if problem:
+                bad = [problem, *bad]
+            else:
+                items = [current.get(i["e"], i) for i in items]
+                bad = mismatches(items, rows, self.need, self.twins)
+                if bad:
+                    bad = [f"元のメール {len(todo)} 通を読み直しても一致しない", *bad]
+                else:
+                    info["rehashed"] = len(todo)
+                    log.warning(
+                        "計画のハッシュが古いため、元のメール %d 通を読み直して照合しました: %s", len(todo), pst
+                    )
+        return bad, info | {"size_delta": size_deltas(items, rows, self.need)}
 
-    def _fill_part_hashes(self, expected: list[dict], actual: list[dict]) -> bool:
-        """1.2.6 以前の計画には部分ごとの要約が無い。不一致のときだけ、関係する元のメールから取り直す（§21）。"""
-        fill = getattr(self.ops, "part_hashes", None)
-        keys = {(r["f"], r["k"]) for r in actual if r.get("hp")}
-        todo = [r for r in expected if r.get("h") and not r.get("hp") and (r["f"], r["k"]) in keys][:MAX_PART_FILL]
-        for r in todo:
-            try:
-                r["hp"] = fill(r["e"])
-            except Exception as ex:  # 診断用。取れなくても照合結果は変えない
-                log.warning("部分ごとの要約を取れません: %s key=%s: %r", r["f"], r["k"], ex)
-        return bool(fill and todo)
+    def _to_reread(self, items: list[dict], rows: list[dict]) -> list[dict]:
+        """計画のハッシュを読み直す行。組のうち合わない行だけでなく、その組の全部（§22）。"""
+        groups = _groups_to_reread(items, rows, self.need)
+        return [i for i in items if (i["k"], i["p"]) in groups]
+
+    def _reread(self, todo: list[dict]) -> tuple[dict[str, dict], str | None]:
+        """計画の EntryID のメールを今の元PSTから読み直す。戻り値: (EntryID→今の行, 読み直した値を使えない理由)。
+
+        EntryID ごとに読むので、「A・B のつもりが A・A」の取り違えは読み直した後も一致しない。
+        フォルダー・SearchKey・指紋のどれかが計画と違えば、計画したメールだと言えないので使わない。
+        """
+        try:
+            current = {r["e"]: r for r in self.ops.reread(todo)}
+        except Exception as ex:  # 読み直せなくても、元の不一致のまま止める
+            log.warning("元のメールを読み直せません: %r", ex)
+            return {}, f"元のメールを読み直せない: {ex!r}"
+        same = ("f", "k", "p")
+        changed = [i for i in todo if i["e"] not in current or any(current[i["e"]][c] != i[c] for c in same)]
+        return current, f"元のメール {len(changed)} 通が計画と違う・見つからない" if changed else None
 
     # §16.8 の判定順
     def resume(self, r: dict) -> None:
@@ -336,7 +390,7 @@ class _Side:
                 f"{pst.name} を閉じた後の空き {ops.free_bytes() / GB:.1f}GB が予備を下回ったため捨てた",
                 transient=True,
             )
-        bad, deltas = self.check([start, end], pst)
+        bad, info = self.check([start, end], pst)
         if bad:
             error = StepError(
                 "CHUNK_MISMATCH",
@@ -363,7 +417,7 @@ class _Side:
             "range": [start, end],
             "status": VERIFIED,
             "pst_size": pst_size,
-            "size_delta": deltas,
+            **info,
         }
         self.records.append(r)
         self.save()

@@ -56,7 +56,9 @@ def setup_logging(log_dir: Path) -> None:
     for old in log_dir.glob("run-*.jsonl"):
         if old.stat().st_mtime < cutoff:
             old.unlink(missing_ok=True)
-    fh = logging.FileHandler(log_dir / f"run-{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}.jsonl", encoding="utf-8")
+    name = f"run-{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}.jsonl"
+    # 孤立サロゲートを含むフォルダー名があると、その行（原因の記録）が丸ごと失われるため
+    fh = logging.FileHandler(log_dir / name, encoding="utf-8", errors="backslashreplace")
     fh.setFormatter(JsonFormatter())
     root = logging.getLogger()
     root.setLevel(logging.INFO)
@@ -112,7 +114,11 @@ def delegate_to_32bit(argv: list[str]) -> int | None:
         log.warning("32ビット版 Outlook ですが PSTMigration32.exe がありません。64ビット版のまま続けます")
         return None
     log.info("32ビット版 Outlook のため %s に任せます", exe32)
-    return subprocess.run([str(exe32), *argv], check=False, creationflags=subprocess.CREATE_NO_WINDOW).returncode
+    try:
+        return subprocess.run([str(exe32), *argv], check=False, creationflags=subprocess.CREATE_NO_WINDOW).returncode
+    except OSError as e:  # 起動を拒否された・コピー途中。ファイルが無いときと同じく続け、状態を NAS に出す（§22）
+        log.error("PSTMigration32.exe を起動できません。64ビット版のまま続けます: %s", e)
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:

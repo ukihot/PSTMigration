@@ -10,6 +10,7 @@ import contextlib
 import gc
 import hashlib
 import itertools
+import logging
 import os
 import time
 import traceback
@@ -18,6 +19,8 @@ from pathlib import Path
 
 from pstmigration import rules
 from pstmigration.state import StepError
+
+log = logging.getLogger(__name__)
 
 # 内容テーブルの列
 PR_ENTRYID = 0x0FFF0102
@@ -211,6 +214,12 @@ PR_ATTACH_LONG_FILENAME_W = 0x3707001F
 PR_ATTACH_DATA_BIN = 0x37010102
 PR_ATTACH_DATA_OBJ = 0x3701000D
 ATTACH_EMBEDDED_MSG = 5
+# 値が無い・その形では取り出せない（何度読んでも同じ）。これ以外のエラーは読み取り失敗で、空の値とみなさない（§22）
+ABSENT = {
+    0x8004010F,  # MAPI_E_NOT_FOUND
+    0x80040102,  # MAPI_E_NO_SUPPORT
+    0x80004002,  # MAPI_E_INTERFACE_NOT_SUPPORTED
+}
 FOLDER_GENERIC = 1
 OPEN_IF_EXISTS = 1
 QUERY_BATCH = 500
@@ -385,22 +394,32 @@ class MapiStore:
     def rows(self, folder) -> list:
         return _query(folder.GetContentsTable(0), MSG_COLUMNS)
 
-    def digest(self, eid: bytes) -> str:
-        return digest(self._parts(self.store.OpenEntry(eid, None, 0)))
+    def hashes(self, eid: bytes) -> tuple[str | None, dict]:
+        """(本文・添付のハッシュ h, 部分ごとの要約 hp)。メールを開くのは1回。
 
-    def hashes(self, eid: bytes) -> tuple[str, dict]:
-        """(本文・添付のハッシュ h, 部分ごとの要約 hp)。メールを開くのは1回。"""
-        parts = self._parts(self.store.OpenEntry(eid, None, 0))
+        読み取りに失敗したら h=None（照合で一致にしない。§16.6）。hp にエラー番号を残す。
+        """
+        import pywintypes
+
+        try:
+            parts = self._parts(self.store.OpenEntry(eid, None, 0))
+        except pywintypes.com_error as ex:
+            code = f"0x{ex.hresult & 0xFFFFFFFF:08X}"
+            log.warning("本文・添付を読み取れないため、ハッシュを計算できません: %s", code)
+            return None, {"エラー": code}
         return digest(parts), part_summary(parts)
 
     def _parts(self, msg) -> list[bytes]:
         import pythoncom
+        import pywintypes
 
         def read(obj, tag) -> bytes:
             try:
                 s = obj.OpenProperty(tag, pythoncom.IID_IStream, 0, 0)
-            except Exception:  # 値が無い
-                return b""
+            except pywintypes.com_error as ex:
+                if ex.hresult & 0xFFFFFFFF in ABSENT:
+                    return b""
+                raise
             out = []
             while chunk := s.Read(1 << 20):
                 out.append(chunk)
@@ -410,7 +429,7 @@ class MapiStore:
         for n in sorted(r[0][1] for r in _query(msg.GetAttachmentTable(0), (PR_ATTACH_NUM,))):
             a = msg.OpenAttach(n, None, 0)
             method, name = (value(p) for p in a.GetProps((PR_ATTACH_METHOD, PR_ATTACH_LONG_FILENAME_W), 0)[1])
-            parts.append(f"{method}|{name}".encode())
+            parts.append(f"{method}|{name}".encode("utf-8", "surrogatepass"))  # 孤立サロゲートを含む名前もある
             if method == ATTACH_EMBEDDED_MSG:
                 parts.extend(self._parts(a.OpenProperty(PR_ATTACH_DATA_OBJ, _mapi().IID_IMessage, 0, 0)))
             else:
@@ -503,6 +522,20 @@ def add_hashes(store: MapiStore, items: list[dict], need: set[tuple]) -> None:
     for i in items:
         if (i["k"], i["p"]) in need:
             i["h"], i["hp"] = store.hashes(bytes.fromhex(i["e"]))
+
+
+def reread(store: MapiStore, items: list[dict]) -> list[dict]:
+    """計画の行のうち、今も計画のフォルダーにあるメールの、今の行とハッシュ（§22）。読み取りだけ。"""
+    eids, paths, out = {i["e"] for i in items}, {i["f"] for i in items}, []
+    for path, eid, _, _ in store.walk():  # 計画と同じたどり方（同名フォルダーも全部見る）
+        if path not in paths:
+            continue
+        for props in store.rows(store.open(eid)):
+            _, r = _row(path, props)
+            if r["e"] in eids:
+                r["h"], r["hp"] = store.hashes(bytes.fromhex(r["e"]))
+                out.append(r)
+    return out
 
 
 class ChunkWriter:

@@ -228,7 +228,7 @@ def test_upload_mismatch_with_locked_source_is_retried_not_access_denied(tmp_pat
     src.write_bytes(b"abc")
     real = transfer.sha256_file
 
-    def sha(p):
+    def sha(p, **_):
         if p == src:  # 照合後にローカルを読み直すと、別プロセスが掴んでいる
             raise PermissionError(13, "Permission denied")
         return real(p)

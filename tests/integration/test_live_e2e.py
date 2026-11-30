@@ -65,7 +65,7 @@ def add(folder, subject, when, body, attach=None, key=None):
 @pytest.fixture
 def world(tmp_path):
     """テスト用の元PST（旧・新・添付・SearchKeyまで同じで本文違い）と、ライブ分割の設定・state。"""
-    profile = f"PSTM-IT-source-{os.getpid()}"
+    profile = f"PSTM-IT-source-{os.getpid()}-{os.urandom(3).hex()}"
     expected = {"old": Counter(), "new": Counter()}  # オラクル：作ったメールの (件名, 本文)
     with mapilive.Mapi():
         profiles_before = mapilive.profile_names()

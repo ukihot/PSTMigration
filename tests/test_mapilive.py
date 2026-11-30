@@ -3,6 +3,9 @@
 from datetime import UTC, datetime
 
 import pytest
+import pywintypes
+from hypothesis import given
+from hypothesis import strategies as st
 
 from pstmigration import config, mapilive
 
@@ -159,3 +162,150 @@ def test_contact_folders_are_copied_with_their_subfolders_under_one_box_per_stor
 
 def test_store_without_contact_folders_has_empty_plan():
     assert mapilive.contact_copy_plan([(r"\受信トレイ", b"1", "mail", "IPF.Note")], box="2. IMAP") == []
+
+
+# ---- §22 本文・添付のハッシュ：読み取りに失敗した値を「空」とみなさない -----------------------------
+
+
+def com_error(code):
+    return pywintypes.com_error(code - (1 << 32), "MAPI", None, None)
+
+
+NOT_FOUND, CALL_FAILED = 0x8004010F, 0x80004005
+
+
+class FakeStream:
+    def __init__(self, data, error=None):
+        self.chunks, self.error = [data[:3], data[3:]], error
+
+    def Read(self, n):
+        chunk = next((c for c in self.chunks if c), b"")
+        if chunk:
+            self.chunks.remove(chunk)
+            return chunk
+        if self.error:
+            raise self.error  # 途中まで読めてから失敗する
+        return b""
+
+
+class FakeProps:
+    """メール・添付。values：タグ→bytes・例外（開けない）・(bytes, 例外)（途中で失敗）・FakeProps（埋め込み）。"""
+
+    def __init__(self, values=None, attachments=(), method=1, name="a.pdf"):
+        self.values, self.attachments, self.method, self.name = values or {}, attachments, method, name
+
+    def OpenProperty(self, tag, iid, flags, access):
+        v = self.values.get(tag, com_error(NOT_FOUND))
+        if isinstance(v, Exception):
+            raise v
+        if isinstance(v, FakeProps):
+            return v
+        return FakeStream(*v) if isinstance(v, tuple) else FakeStream(v)
+
+    def GetAttachmentTable(self, flags):
+        return FakeTable([[(mapilive.PR_ATTACH_NUM, n)] for n in range(len(self.attachments))])
+
+    def OpenAttach(self, n, iid, flags):
+        return self.attachments[n]
+
+    def GetProps(self, tags, flags):
+        return 0, [(tags[0], self.method), (tags[1], self.name)]
+
+
+class FakeTable:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def SetColumns(self, cols, flags):
+        pass
+
+    def QueryRows(self, n, flags):
+        rows, self.rows = self.rows, []
+        return rows
+
+
+def hashes(msg):
+    store = object.__new__(mapilive.MapiStore)
+    store.store = type("S", (), {"OpenEntry": lambda self, *a: msg})()
+    return store.hashes(b"\x01")
+
+
+TAGS = [mapilive.PR_BODY_W, mapilive.PR_HTML, mapilive.PR_RTF_COMPRESSED]
+_part = st.none() | st.binary(max_size=6)  # None：値が無い
+_file = st.builds(lambda data, name: ("file", data, name), st.binary(max_size=6), st.sampled_from(["a", "b", "\udf38"]))
+_message = st.recursive(
+    st.tuples(st.tuples(_part, _part, _part), st.lists(_file, max_size=2)),
+    lambda m: st.tuples(st.tuples(_part, _part, _part), st.lists(_file | m.map(lambda x: ("msg", x, "m")), max_size=2)),
+    max_leaves=3,
+)
+
+
+def build(message):
+    parts, attachments = message
+    files = []
+    for kind, body, name in attachments:
+        if kind == "msg":
+            files.append(FakeProps({mapilive.PR_ATTACH_DATA_OBJ: build(body)}, (), mapilive.ATTACH_EMBEDDED_MSG, name))
+        else:
+            files.append(FakeProps({mapilive.PR_ATTACH_DATA_BIN: body}, (), 1, name))
+    return FakeProps({t: p for t, p in zip(TAGS, parts, strict=True) if p is not None}, files)
+
+
+def visible(message):
+    """中身として区別すべきもの。値が無いことと、空の値は区別しない。"""
+    parts, attachments = message
+    return [p or b"" for p in parts], [(k, visible(b) if k == "msg" else b, n) for k, b, n in attachments]
+
+
+@given(_message, _message)
+def test_hash_is_equal_exactly_when_body_and_attachments_are_equal(a, b):
+    (ha, sa), (hb, sb) = hashes(build(a)), hashes(build(b))
+    assert hashes(build(a)) == (ha, sa)  # 何度読んでも同じ
+    assert (ha == hb) == (visible(a) == visible(b))
+    assert (sa == sb) == (ha == hb)  # 診断用の要約も、判定と食い違わない（「部分は同じ」は読む時期の違いだけ）
+
+
+@pytest.mark.parametrize("code", sorted(mapilive.ABSENT))
+def test_absent_value_is_empty_but_still_hashed(code):
+    h, parts = hashes(FakeProps({mapilive.PR_BODY_W: b"text", mapilive.PR_HTML: com_error(code)}))
+    assert h == hashes(FakeProps({mapilive.PR_BODY_W: b"text"}))[0] and parts["HTML"][0] == 0
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("where", ["body", "attachment", "embedded"])
+def test_failed_read_gives_no_hash_instead_of_an_empty_value(where, partial):
+    """失敗を空とみなすと、本文を読めない別々のメールが同じハッシュになり、取り違えを見逃す。"""
+    error = com_error(CALL_FAILED)
+    broken = (b"abcdef", error) if partial else error
+    if where == "body":
+        msg = FakeProps({mapilive.PR_BODY_W: broken})
+    elif where == "attachment":
+        msg = FakeProps({}, [FakeProps({mapilive.PR_ATTACH_DATA_BIN: broken})])
+    else:
+        inner = FakeProps({mapilive.PR_BODY_W: broken})
+        msg = FakeProps({}, [FakeProps({mapilive.PR_ATTACH_DATA_OBJ: inner}, (), mapilive.ATTACH_EMBEDDED_MSG)])
+    assert hashes(msg) == (None, {"エラー": "0x80004005"})
+
+
+def test_reread_finds_planned_mails_in_same_named_folders_and_skips_moved_ones(monkeypatch):
+    def props(eid):
+        values = {mapilive.PR_ENTRYID: eid, mapilive.PR_SEARCH_KEY: b"K", mapilive.PR_SUBJECT: "件名"}
+        return [
+            (t, values[t]) if t in values else ((t & 0xFFFF0000) | PT_ERROR, E_NOT_FOUND) for t in mapilive.MSG_COLUMNS
+        ]
+
+    folders = {b"in1": [b"\x01"], b"in2": [b"\x02", b"\x09"], b"del": [b"\x03"]}
+    store = object.__new__(mapilive.MapiStore)
+    store.walk = lambda: [
+        ("\\受信", b"in1", "mail", None),
+        ("\\受信", b"in2", "mail", None),
+        ("\\削除", b"del", "mail", None),
+    ]
+    store.open = lambda eid: eid
+    store.rows = lambda f: [props(e) for e in folders[f]]
+    store.hashes = lambda eid: ("h" + eid.hex(), {})
+    got = mapilive.reread(store, [{"e": e, "f": "\\受信"} for e in ("01", "02", "03")])
+    assert [(r["e"], r["f"], r["k"], r["h"]) for r in got] == [
+        ("01", "\\受信", "4b", "h01"),
+        ("02", "\\受信", "4b", "h02"),
+    ]

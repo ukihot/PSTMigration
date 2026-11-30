@@ -1,6 +1,10 @@
 """束の状態遷移・中断・再開（設計書 §16.8、§16.9）。
 
 MAPI は偽物（束PSTを JSON で表す。作り直すたびに乱数が入り、SHA-256 が変わる＝本物の PST と同じ性質）。
+元PSTは計画とは別に持ち、計画した後に本文・件名が変わる。コピーは本物の CopyMessages と同じく、計画の行ではなく
+元PSTの EntryID から読む。計画のハッシュは古かったり、計算に失敗して無かったりする（§22。本番で起きたこと）。
+正しさは、計画した各メールに、束の中のメールを1通ずつ対応させられるかで判定する。対応してよいのは、
+そのメール自身の「計画時の中身」か「コピーを頼んだ時点の中身」だけ（World.truth）。実装の照合関数は使わない。
 NAS はローカルフォルダーで、転送は本物の transfer.upload を使う。
 「中断」は BaseException を投げて表す（except Exception では捕まらない）。finally は走るので、
 finally が走らない本当のプロセス強制終了は、隔離PSTの統合試験で別に確かめる。
@@ -38,24 +42,56 @@ def decode(path: Path) -> list[tuple]:
     return [(r["f"], r["k"], r["p"], r["c"]) for r in json.loads(b)["rows"]]
 
 
-class World:
-    """偽の MAPI・7z・NAS と state.json。ops として chunks.run_bucket に渡す。"""
+def content(m: dict) -> tuple:
+    return m["f"], m["k"], m["p"], m["c"]
 
-    def __init__(self, root: Path, plan: dict[str, list[dict]]):
+
+def matched(rows: list[tuple], asked: list[tuple[str, set]]) -> int:
+    """束の中のメールを、計画したメールに1通ずつ対応させられる最大の数（二部マッチング）。
+
+    単純な多重集合の比較では、正しい中身が2通り（計画時・コピー時）あるメールを判定できない。
+    """
+    owner: dict[int, int] = {}
+
+    def assign(i: int, seen: set[int]) -> bool:
+        for j, (_, valid) in enumerate(asked):
+            if rows[i] in valid and j not in seen:
+                seen.add(j)
+                if j not in owner or assign(owner[j], seen):
+                    owner[j] = i
+                    return True
+        return False
+
+    return sum(assign(i, set()) for i in range(len(rows)))
+
+
+class World:
+    """偽の元PST・MAPI・7z・NAS と state.json。ops として chunks.run_bucket に渡す。
+
+    unplanned は計画外のメール（日付不明など）。コピーの取り違えの相手にはなりうる。
+    """
+
+    def __init__(self, root: Path, plan: dict[str, list[dict]], unplanned: list[dict] = ()):
         self.work, self.nas, self.state = root / "work", root / "nas", root / "state.json"
         self.work.mkdir()
         self.nas.mkdir()
-        self.plan = plan
-        self.need = chunks.hash_needed(plan["new"] + plan["old"])
-        for items in plan.values():
-            for it in items:
-                it["h"] = it["c"] if (it["k"], it["p"]) in self.need else None
+        self.source = {m["e"]: dict(m) for m in (*plan["new"], *plan["old"], *unplanned)}
+        self.planned = {e: content(m) for e, m in self.source.items()}  # 計画時の中身
+        self.truth: dict[str, list[tuple]] = {}  # 束の名前（拡張子なし）→ コピーを頼んだ (EntryID, 正しい中身の集合)
+        rows = list(self.source.values())
+        self.need, self.twins = chunks.hash_needed(rows), chunks.subject_twins(rows)
+        self.plan = {b: [{k: v for k, v in m.items() if k != "c"} for m in items] for b, items in plan.items()}
+        for it in (*self.plan["new"], *self.plan["old"]):
+            it["h"] = self.source[it["e"]]["c"] if (it["k"], it["p"]) in self.need else None
+        self.reread_error = None
         self.countdown = None  # 設定してから n 回目の操作で落ちる
         self.crash_on = None  # (操作名, n)：設定してからその操作の n 回目で落ちる
         self.capacity = BIG_DISK  # 空き容量 = 容量 − 作業フォルダーの使用量
         self.close_growth = 0  # 束PSTを閉じたときに増えるバイト数
-        self.glitch = False
-        self.glitched = False  # 取り違えを実際に起こしたか
+        self.glitch = None  # 次のコピーで起こす間違い（GLITCHES）
+        self.glitched = False  # 間違いを実際に起こしたか
+        self.rename_next = False  # 次のコピーで、最後のメールの件名の表現が変わる（正しいコピー。§19）
+        self.ambiguous_subject = False  # 区別できない組のメールの件名が変わったか（不一致で止まってよい）
         self.calls = Counter()
         self.opened = []  # (束PST名, 最初の束か)
         self.on_uploaded = None  # 束を送り終えるたびに呼ぶ
@@ -94,6 +130,20 @@ class World:
         self.tick("rows")
         data = json.loads(path.read_bytes())
         return [{**r, "h": r["c"] if (r["k"], r["p"]) in need else None} for r in data["rows"]]
+
+    def reread(self, items: list[dict]) -> list[dict]:
+        self.tick("reread")
+        if self.reread_error:
+            raise self.reread_error
+        return [{**self.source[i["e"]], "h": self.source[i["e"]]["c"]} for i in items if i["e"] in self.source]
+
+    def rename(self, m: dict, subject: str) -> dict:
+        """件名だけが違うメール。区別できない組なら、照合が不一致になることを許す。"""
+        rest = "|".join(m["p"].rsplit("|", 4)[1:])
+        new = {**m, "p": f"{subject}|{rest}"}
+        if new["p"] != m["p"] and ((m["k"], m["p"]) in self.need or (m["k"], rest) in self.twins):
+            self.ambiguous_subject = True
+        return new
 
     def pack(self, pst: Path) -> Path:
         self.tick("pack")
@@ -146,44 +196,71 @@ class World:
                 work=self.work,
                 prefix=PREFIX[b],
                 need=self.need,
+                twins=self.twins,
                 limits=LIMITS,
                 on_uploaded=self.on_uploaded,
             )
         return records
 
     # ---- オラクル（実装の判定を使わない） ----
-    def nas_contents(self, bucket: str) -> Counter:
-        c = Counter()
-        for p in self.nas.glob(PREFIX[bucket] + "_*"):
-            if not p.name.endswith(".partial"):
-                c.update(decode(p))
-        return c
+    def nas_files(self) -> list[Path]:
+        return [p for b in PREFIX.values() for p in self.nas.glob(b + "_*") if not p.name.endswith(".partial")]
 
-    def planned(self, bucket: str) -> Counter:
-        return Counter((i["f"], i["k"], i["p"], i["c"]) for i in self.plan[bucket])
+    def assert_uploaded_is_faithful(self, r: dict) -> None:
+        """転送済みの束：計画の範囲の EntryID を1回ずつコピーし、中身が1通ずつ元のメールに対応する。"""
+        asked, got = self.truth[Path(r["name"]).stem], decode(self.nas / r["name"])
+        assert [e for e, _ in asked] == [i["e"] for i in self.plan[r["bucket"]][slice(*r["range"])]]
+        assert len(got) == len(asked) == matched(got, asked), f"{r['name']} の中身が元と違う: {got} / {asked}"
+        assert transfer.sha256_file(self.nas / r["name"]) == r["sha256"]
 
     def assert_completed_correctly(self, records: list[dict]) -> None:
-        for b in ("new", "old"):
-            assert self.nas_contents(b) == self.planned(b), f"{b}: NAS の中身が計画と違う"
+        assert sorted(p.name for p in self.nas_files()) == sorted(r["name"] for r in records)
         for r in records:
-            assert transfer.sha256_file(self.nas / r["name"]) == r["sha256"]
+            self.assert_uploaded_is_faithful(r)
+        for b, items in self.plan.items():  # 全部の束を合わせて、計画のメールを漏れなく1回ずつ
+            copied = [e for r in records if r["bucket"] == b for e, _ in self.truth[Path(r["name"]).stem]]
+            assert sorted(copied) == sorted(i["e"] for i in items)
         assert not list(self.work.glob("*_mail_*")), "完了後にローカルの束が残っている"
+
+
+# CopyMessages の間違い：A・B のつもりが A・A／欠落／重複／別フォルダー／ストアの別のメール（計画外も）
+GLITCHES = ["swap", "drop", "dup", "folder", "foreign"]
 
 
 class Writer:
     def __init__(self, world: World, path: Path):
         self.w, self.path = world, path
         world.tick("open")
-        if not path.exists():
-            path.write_text(json.dumps({"nonce": os.urandom(8).hex(), "rows": []}))
+        assert not path.exists(), "作りかけの束に書き足そうとした"  # 本物（TempProfile create）も拒否する
+        path.write_text(json.dumps({"nonce": os.urandom(8).hex(), "rows": []}))
+        world.truth[path.stem] = []
 
     def copy(self, batch: list[dict]) -> None:
         w = self.w
         w.tick("copy")
-        rows = [dict(i) for i in batch]
-        if w.glitch and len(rows) >= 2:  # CopyMessages の取り違え：A・B のつもりが A・A
-            rows[-1] = rows[0]
-            w.glitch, w.glitched = False, True
+        rows = [dict(w.source[i["e"]]) for i in batch]  # 計画の行ではなく、元PSTの今の中身
+        valid = [{w.planned[m["e"]], content(m)} for m in rows]
+        if w.rename_next:
+            rows[-1] = w.rename(rows[-1], "表現が変わった件名")
+            valid[-1].add(content(rows[-1]))
+            w.rename_next = False
+        w.truth[self.path.stem] += [(m["e"], v) for m, v in zip(rows, valid, strict=True)]
+        before = Counter(map(content, rows))
+        if w.glitch:
+            last, f = rows[-1], rows[-1]["f"]
+            if w.glitch == "swap":
+                rows[-1] = {**rows[0], "f": f}
+            elif w.glitch == "drop":
+                rows.pop()
+            elif w.glitch == "dup":
+                rows.append(last)
+            elif w.glitch == "folder":
+                rows[-1] = {**last, "f": f + "2"}
+            else:
+                rows[-1] = {**next(reversed(w.source.values())), "f": f}
+            w.glitch = None
+        w.glitched |= Counter(map(content, rows)) != before  # 中身まで同じなら、間違いではない
+        rows = [{k: m[k] for k in ("f", "k", "p", "c", "s")} for m in rows]  # 束の中では EntryID が変わる
         data = json.loads(self.path.read_text())
         half = len(rows) // 2
         data["rows"] += rows[:half]
@@ -199,9 +276,19 @@ class Writer:
             self.path.write_text(json.dumps(data))
 
 
+def fp(subject: str, day: int = 1) -> str:
+    """本番と同じ5項目の指紋（件名・配信日時・送信日時・クラス・添付）。"""
+    t = f"2020-01-{day:02d}T00:00:00+00:00"
+    return f"{subject}|{t}|{t}|IPM.Note|0"
+
+
+def mail(e: str, f: str, k: str, p: str, c: str, s: int = 40) -> dict:
+    return {"e": e, "f": f, "k": k, "p": p, "c": c, "s": s}
+
+
 def make_plan(n_new: int, n_old: int) -> dict[str, list[dict]]:
     def items(b, n):
-        return [{"e": f"{b}{i}", "f": "受信", "k": f"K{i}", "p": "P", "c": f"c{i}", "s": 40} for i in range(n)]
+        return [mail(f"{b}{i}", "受信", f"K{b}{i}", fp("P"), f"c{i}") for i in range(n)]
 
     return {"new": items("new", n_new), "old": items("old", n_old)}
 
@@ -319,12 +406,140 @@ def test_partial_copy_crash_leaves_no_duplicates(world):
     resume(world)
 
 
-def test_wrong_copy_is_failed_not_completed(world):
-    world.glitch = True
+@pytest.mark.parametrize("glitch", GLITCHES)
+def test_wrong_copy_is_failed_not_completed(world, glitch):
+    world.glitch = glitch
     with pytest.raises(StepError) as e:
         world.run()
+    assert world.glitched
     assert e.value.code == "CHUNK_MISMATCH" and e.value.final
     assert not list(world.nas.glob("*_mail_*"))  # 取り違えた束は NAS に送らない
+
+
+# ---- §22：計画のハッシュが元PSTの今の中身と違う（TYCO264・265・204 など5台で FAILED を繰り返した） ----------
+
+
+def same_key_world(root: Path) -> World:
+    """SearchKey＋指紋が同じで中身が違う2通（ハッシュで区別する組）と、ほかのメール1通。"""
+    new = [mail(f"n{i}", "受信", "X", fp("同じ"), c) for i, c in enumerate(("c1", "c2"))]
+    return World(root, {"new": [*new, mail("n2", "受信", "Y", fp("別"), "c3")], "old": []})
+
+
+@pytest.mark.parametrize("stale", ["古いハッシュ", None])  # None：計画のときに本文を読み取れなかった
+def test_stale_plan_hash_is_resolved_by_rereading_the_source(tmp_path, stale):
+    w = same_key_world(tmp_path)
+    w.plan["new"][0]["h"] = stale
+    (r,) = resume(w)
+    assert r["rehashed"] == 2  # 合わない1通だけでなく、区別が必要な組を全部読み直した
+    assert w.calls["reread"] == 1
+
+
+def test_source_is_not_reread_when_the_plan_already_matches(tmp_path):
+    w = same_key_world(tmp_path)
+    (r,) = resume(w)
+    assert "rehashed" not in r and w.calls["reread"] == 0
+
+
+def failed_mismatch(w: World) -> str:
+    with pytest.raises(StepError) as e:
+        w.run()
+    assert (e.value.code, e.value.final) == ("CHUNK_MISMATCH", True)
+    assert not w.nas_files()
+    return e.value.details["mismatches"][0]
+
+
+@pytest.mark.parametrize("glitch", ["swap", "drop", "dup", "folder"])
+def test_rereading_never_hides_a_wrong_copy(tmp_path, glitch):
+    """計画のハッシュが古くても、取り違え・欠落・重複は読み直した後も不一致のまま。"""
+    w = same_key_world(tmp_path)
+    w.plan["new"] = w.plan["new"][:2]
+    for i in w.plan["new"]:
+        i["h"] = "古いハッシュ"
+    w.glitch = glitch
+    assert "読み直しても一致しない" in failed_mismatch(w)
+
+
+@pytest.mark.parametrize("change", [{"f": "削除済み"}, {"k": "Z"}, {"p": fp("同じ", day=9)}, None])
+def test_reread_mail_that_is_no_longer_the_planned_one_is_not_accepted(tmp_path, change):
+    """EntryID が同じでも、フォルダー・SearchKey・指紋が計画と違うか、もう無ければ、計画したメールとみなさない。"""
+    w = same_key_world(tmp_path)
+    w.plan["new"][0]["h"] = "古いハッシュ"
+    real = w.reread
+
+    def reread(items):
+        rows = real(items)
+        return rows[1:] if change is None else [{**rows[0], **change}, *rows[1:]]
+
+    w.reread = reread
+    assert "1 通が計画と違う・見つからない" in failed_mismatch(w)
+
+
+def test_reread_failure_keeps_the_original_mismatch(tmp_path):
+    w = same_key_world(tmp_path)
+    w.plan["new"][0]["h"] = "古いハッシュ"
+    w.reread_error = RuntimeError("MAPI session lost")
+    assert "読み直せない" in failed_mismatch(w)
+
+
+def test_body_changed_again_during_verification_is_not_accepted(tmp_path):
+    """コピーの後・読み直しの前に本文がまた変わった。束は元の今の中身ではないので合格にしない。"""
+    w = same_key_world(tmp_path)
+    w.plan["new"][0]["h"] = "古いハッシュ"
+    real = w.reread
+
+    def reread(items):
+        w.source["n0"]["c"] = "コピー後に変わった本文"
+        return real(items)
+
+    w.reread = reread
+    assert "読み直しても一致しない" in failed_mismatch(w)
+
+
+def test_copying_one_of_two_mails_that_differ_only_in_subject_is_detected(tmp_path):
+    """複製して件名を編集したメール（SearchKey・日時は同じ）。B の代わりに A が入った束を合格にしない。"""
+    new = [mail("a", "受信", "X", fp("A"), "c"), mail("b", "受信", "X", fp("B"), "c")]
+    w = World(tmp_path, {"new": new, "old": []})
+    w.glitch = "swap"
+    failed_mismatch(w)
+
+
+def test_subject_twin_outside_the_chunk_is_detected(tmp_path):
+    """取り違えの相手は、束の外・計画外（日付不明など）のメールのこともある。"""
+    w = World(
+        tmp_path,
+        {"new": [mail("a", "受信", "X", fp("A"), "c")], "old": []},
+        unplanned=[mail("b", "削除済み", "X", fp("B"), "c")],
+    )
+    w.glitch = "foreign"
+    failed_mismatch(w)
+
+
+def test_subject_edited_to_match_its_twin_after_planning_does_not_hide_a_wrong_copy(tmp_path):
+    """計画の後に相手の件名が B と同じになり、B の代わりに相手がコピーされた。指紋は同じでも中身が違う（§22.3）。"""
+    w = World(
+        tmp_path,
+        {"new": [mail("b", "受信", "X", fp("B"), "本文B")], "old": []},
+        unplanned=[mail("x", "削除済み", "X", fp("A"), "本文X")],
+    )
+    w.source["x"] = w.rename(w.source["x"], "B")
+    w.glitch = "foreign"
+    failed_mismatch(w)
+
+
+def test_oracle_matches_each_mail_to_its_own_valid_contents():
+    """テストの正解そのものの確認：取り違えは通さず、正しいコピーを間違いとしない。"""
+    a, b, c = ("f", "k", "A", "1"), ("f", "k", "B", "2"), ("f", "k", "C", "3")
+    assert matched([a, b], [("1", {a}), ("2", {b})]) == 2
+    assert matched([a, a], [("1", {a}), ("2", {b})]) == 1  # A・B のつもりが A・A
+    assert matched([a, a], [("1", {a}), ("2", {a, c})]) == 2  # 中身が同じ2通。片方だけ件名の表現が変わりうる
+    assert matched([a, b], [("1", {a, b}), ("2", {a})]) == 2  # 先に決めた組を付け替える
+    assert matched([a, b, b], [("1", {a}), ("2", {b})]) == 2  # 余計な1通
+
+
+def test_changed_subject_of_a_unique_mail_is_accepted(world):
+    world.rename_next = True
+    resume(world)
+    assert not world.ambiguous_subject
 
 
 def test_disk_shortage_is_transient_and_resumable(world):
@@ -374,7 +589,7 @@ def test_old_chunk_without_room_for_7z_is_discarded_before_packing(tmp_path):
 def test_single_mail_larger_than_target_gets_its_own_chunk(tmp_path):
     plan = make_plan(3, 0)
     plan["new"][1]["s"] = 10_000  # 1通で束の目標を超える
-    plan["new"][1]["c"] = "x" * 2000
+    plan["new"][1]["c"] = "x" * 2000  # 中身は元PSTに入る（World が source に写す）
     w = World(tmp_path, plan)
     records = resume(w)
     assert [r["range"] for r in records] == [[0, 1], [1, 2], [2, 3]]
@@ -387,6 +602,7 @@ CRASH_POINTS = [
     "copy",
     "copy-half",
     "rows",
+    "reread",
     "pack",
     "pack-written",
     "remote_delete",
@@ -397,11 +613,14 @@ CRASH_POINTS = [
     "saved",
 ]
 
-_items = st.lists(
+SUBJECTS = ["A", "B", "A|B"]  # 区切り文字と同じ | を含む件名もある
+
+# 衝突しやすいよう値の種類を少なくする：同じ SearchKey で、件名だけ・中身だけが違うメールを作る
+_mails = st.lists(
     st.tuples(
         st.sampled_from(["受信", "送信"]),
         st.sampled_from(["X", "Y", "Z"]),
-        st.sampled_from(["A", "B"]),
+        st.builds(fp, st.sampled_from(SUBJECTS), st.integers(1, 2)),
         st.sampled_from(["c1", "c2", "c3"]),
         st.integers(20, 80),
     ),
@@ -410,15 +629,15 @@ _items = st.lists(
 
 
 class ResumeMachine(RuleBasedStateMachine):
-    @initialize(new=_items, old=_items)
-    def setup(self, new, old):
+    @initialize(new=_mails, old=_mails, unplanned=_mails)
+    def setup(self, new, old, unplanned):
         self.root = Path(tempfile.mkdtemp(prefix="pstm_resume_"))
-        plan = {
-            b: [{"e": f"{b}{i}", "f": f, "k": k, "p": p, "c": c, "s": s} for i, (f, k, p, c, s) in enumerate(lst)]
-            for b, lst in (("new", new), ("old", old))
-        }
-        self.w = World(self.root, plan)
-        self.counts = {b: len(v) for b, v in plan.items()}
+        new, old, unplanned = (
+            [mail(f"{b}{i}", *m) for i, m in enumerate(ms)]
+            for b, ms in (("new", new), ("old", old), ("x", unplanned[:3]))
+        )
+        self.w = World(self.root, {"new": new, "old": old}, unplanned)
+        self.counts = {b: len(v) for b, v in self.w.plan.items()}
         self.failed = False
         self.damaged = False  # NAS の .partial を壊した（次の転送で HASH_MISMATCH になりうる）
 
@@ -444,8 +663,8 @@ class ResumeMachine(RuleBasedStateMachine):
                 allowed.add("DISK_SPACE")
             if self.damaged:
                 allowed.add("HASH_MISMATCH")
-            if self.w.glitched:
-                allowed.add("CHUNK_MISMATCH")
+            if self.w.glitched or self.w.ambiguous_subject:
+                allowed.add("CHUNK_MISMATCH")  # 本文の変化・計画のハッシュの欠落だけでは、ここに入らない
             assert e.code in allowed, f"原因の無いエラー {e.code}: {e}"
             if e.code == "HASH_MISMATCH":
                 self.damaged = False  # 壊れた .partial は消されている
@@ -496,15 +715,43 @@ class ResumeMachine(RuleBasedStateMachine):
     def pst_grows_on_close(self, growth):
         self.w.close_growth = growth
 
+    @rule(glitch=st.sampled_from(GLITCHES))
+    def glitch_next_copy(self, glitch):
+        self.w.glitch = glitch
+
     @rule()
-    def glitch_next_copy(self):
-        self.w.glitch = True
+    def subject_changes_while_copying(self):
+        self.w.rename_next = True
+
+    @precondition(lambda self: self.w.source)
+    @rule(data=st.data(), c=st.sampled_from(["c1", "c2", "c3", "c4"]))
+    def edit_body_in_source(self, data, c):
+        """計画の後に元PSTの本文・添付が変わる（SearchKey・指紋は変わらない）。"""
+        self.w.source[data.draw(st.sampled_from(sorted(self.w.source)))]["c"] = c
+
+    @precondition(lambda self: self.w.source)
+    @rule(data=st.data(), subject=st.sampled_from(SUBJECTS))
+    def edit_subject_in_source(self, data, subject):
+        e = data.draw(st.sampled_from(sorted(self.w.source)))
+        self.w.source[e] = self.w.rename(self.w.source[e], subject)
+
+    @precondition(lambda self: self.w.plan["new"] or self.w.plan["old"])
+    @rule(data=st.data())
+    def plan_hash_was_not_readable(self, data):
+        """計画のときに本文を読み取れず、ハッシュが無い。"""
+        data.draw(st.sampled_from(self.w.plan["new"] + self.w.plan["old"]))["h"] = None
 
     @invariant()
-    def nas_never_holds_unplanned_or_duplicated_mail(self):
-        for b in ("new", "old"):
-            extra = self.w.nas_contents(b) - self.w.planned(b)
-            assert not extra, f"{b}: 計画に無い・計画より多いメールが NAS にある {extra}"
+    def nas_never_holds_wrong_or_duplicated_mail(self):
+        for p in self.w.nas_files():
+            got, asked = decode(p), self.w.truth.get(p.stem, [])
+            assert matched(got, asked) == len(got), f"{p.name}: 頼んでいない・多すぎるメールが NAS にある: {got}"
+
+    @invariant()
+    def every_uploaded_chunk_is_a_faithful_copy(self):
+        for r in self.w.load():
+            if r["status"] == "UPLOADED":
+                self.w.assert_uploaded_is_faithful(r)
 
     @invariant()
     def uploaded_ranges_never_overlap_and_stay_in_plan(self):
@@ -522,10 +769,8 @@ class ResumeMachine(RuleBasedStateMachine):
     def completion_claim_is_true(self):
         records = self.w.load()
         if chunks.completion_problems(records, self.counts) == []:
-            for b in ("new", "old"):
-                assert self.w.nas_contents(b) == self.w.planned(b)
-            for r in records:
-                assert transfer.sha256_file(self.w.nas / r["name"]) == r["sha256"]
+            copied = [e for r in records for e, _ in self.w.truth[Path(r["name"]).stem]]
+            assert sorted(copied) == sorted(i["e"] for items in self.w.plan.values() for i in items)
 
 
 ResumeMachine.TestCase.settings = settings(

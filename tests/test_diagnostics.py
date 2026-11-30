@@ -2,14 +2,15 @@
 
 import csv
 import json
+import logging
 import subprocess
 import sys
 
 import pytest
 
 from pstmigration import __main__ as entry
-from pstmigration import pipeline, report, transfer, winenv
-from pstmigration.state import StepError
+from pstmigration import config, pipeline, report, transfer, winenv
+from pstmigration.state import StepError, new_entry, read_json
 
 
 def test_holders_names_the_process_that_locks_the_file(tmp_path):
@@ -69,7 +70,7 @@ def test_transfer_network_error_records_stage_and_progress(tmp_path, monkeypatch
     src.write_bytes(b"abc" * 1000)
     real = transfer.sha256_file
 
-    def sha(p):
+    def sha(p, **_):
         if p != src:  # NAS 上の .partial の読み直しで切断
             raise OSError(22, "Invalid argument")
         return real(p)
@@ -145,3 +146,63 @@ def test_work_folder_is_excluded_from_content_indexing_and_new_files_inherit(tmp
     (tmp_path / "key1" / "chunk.pst").write_bytes(b"x")
     for p in (tmp_path, tmp_path / "key1", tmp_path / "key1" / "chunk.pst"):
         assert attrs(str(p)) & winenv.FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+
+
+def test_run_continues_in_64bit_when_the_32bit_exe_cannot_be_started(frozen64, monkeypatch):
+    """TYCO136N・TYCO067N（11/23）：起動を拒否されて全体が異常終了し、状態が NAS に出なかった。§22"""
+    tmp, _ = frozen64
+    (tmp / "PSTMigration32.exe").write_bytes(b"")
+
+    def denied(*a, **k):
+        raise PermissionError(13, "アクセスが拒否されました。", None, 5)
+
+    monkeypatch.setattr(subprocess, "run", denied)
+    assert entry.delegate_to_32bit([]) is None
+
+
+@pytest.mark.parametrize("step", ["cleanup", "smtp_addresses", "detect"])
+def test_unresponsive_outlook_during_startup_is_reported_instead_of_crashing(tmp_path, monkeypatch, step):
+    """TYCO264 など4回：Outlook が応答せず COM のメンバーが AttributeError になり、状態が NAS に出なかった。§22"""
+
+    class Unresponsive:
+        ns = type("NS", (), {"CurrentProfileName": "Outlook"})()
+
+        def __getattr__(self, name):
+            def call(*a):
+                if name == step:
+                    raise AttributeError("GetNamespace.Accounts")
+                return []
+
+            return call
+
+    monkeypatch.setenv("COMPUTERNAME", "PC1")
+    (tmp_path / "nas").mkdir()
+    cfg = config.Config(server_root=str(tmp_path / "nas"), work_dir=str(tmp_path / "work"))
+    r = pipeline.Runner(cfg, tmp_path / "home")
+    r.st.data["mailbox"] = "a@x.jp"
+    r.st.psts["k"] = new_entry("k", "C:\\a.pst", False)
+    monkeypatch.setattr(r, "_outlook", lambda: setattr(r, "ol", Unresponsive()) or r.ol)
+    monkeypatch.setattr(r, "_cleanup_temp_profiles", lambda: None)
+    monkeypatch.setattr(r, "_process_entry", lambda e: pytest.fail("準備できていないのに処理した"))
+    monkeypatch.setattr(pipeline, "_ad_mail", lambda: None)
+    r.run()
+    (status,) = (tmp_path / "nas").rglob("status.json")
+    s = read_json(status, None)
+    assert s["last_run_error"]["code"] == "OUTLOOK_COM" and "Accounts" in s["last_run_error"]["message"]
+    assert [p["key"] for p in s["psts"]] == ["k"]  # 台帳の内容は失わない
+
+
+def test_log_line_with_lone_surrogate_is_not_lost(tmp_path):
+    """孤立サロゲートを含むフォルダー名のエラー（原因の記録）が、書き込み時に丸ごと捨てられないこと。"""
+    root = logging.getLogger()
+    before, level = list(root.handlers), root.level
+    try:
+        entry.setup_logging(tmp_path)
+        logging.getLogger("pstmigration").error("壊れた名前 %s", "\udf38")
+    finally:
+        for h in set(root.handlers) - set(before):
+            root.removeHandler(h)
+            h.close()
+        root.setLevel(level)
+    (f,) = tmp_path.glob("run-*.jsonl")
+    assert json.loads(f.read_text(encoding="utf-8").splitlines()[-1])["msg"] == "壊れた名前 \udf38"

@@ -335,9 +335,8 @@ class LiveOps:
     def local_sha(self, path: Path) -> str:
         return local_sha(path, self.cfg.release_wait_sec)
 
-    def part_hashes(self, eid: str) -> dict:
-        """元のメールの本文・HTML・RTF・添付ごとの要約（照合不一致の診断用。§21）。"""
-        return self.source.hashes(bytes.fromhex(eid))[1]
+    def reread(self, items: list[dict]) -> list[dict]:
+        return mapilive.reread(self.source, items)
 
     def unlink(self, path: Path) -> None:
         transfer.unlink(path, wait_sec=self.cfg.release_wait_sec)
@@ -368,7 +367,7 @@ class LiveOps:
 
     def remote_sha(self, name: str) -> str | None:
         p = self.remote / name
-        return self._nas(lambda: transfer.sha256_file(p) if p.exists() else None)
+        return self._nas(lambda: transfer.sha256_nas(p) if p.exists() else None)
 
     def remote_delete(self, name: str) -> None:
         for p in (self.remote / name, self.remote / (name + ".partial")):
@@ -426,8 +425,9 @@ class Runner:
             ready = True
             if not self.scan_only:
                 self._backup_contacts()  # 小さいので、時間のかかる分割より先に
-        except (StepError, pywintypes.com_error) as e:
-            log.error("Outlook を利用できません: %s", e)
+        except (StepError, pywintypes.com_error, AttributeError) as e:
+            # Outlook が応答しないと、COM のメンバーが AttributeError になる（例 GetNamespace.Accounts。§22）
+            log.error("Outlook を利用できません: %s", e, exc_info=isinstance(e, AttributeError))
             self.st.data["last_run_error"] = {
                 "code": getattr(e, "code", "OUTLOOK_COM"),
                 "message": str(e)[:500],
@@ -669,6 +669,8 @@ class Runner:
                 ops = LiveOps(self.cfg, src, work, self.cfg.server_path / e["remote_dir"], plan["mail_folders"])
                 records = e.setdefault("chunks", [])
                 need = {tuple(x) for x in plan["need"]}
+                # 1.2.7 以前の計画には無いので、計画した全メール（旧・新）から求める
+                twins = {tuple(x) for x in plan["twins"]} if "twins" in plan else chunks.subject_twins(planned)
                 prefixes = {"new": Path(self.names.new_pst).stem, "old": Path(self.names.old_pst).stem}
                 for b in ("new", "old"):
                     chunks.run_bucket(
@@ -680,6 +682,7 @@ class Runner:
                         work=work,
                         prefix=prefixes[b],
                         need=need,
+                        twins=twins,
                         limits=self._limits(),
                         on_uploaded=check_source,
                     )
@@ -714,6 +717,7 @@ class Runner:
             "cutoff": self.cfg.cutoff,
             "items": s["items"],
             "need": sorted(list(x) for x in need),
+            "twins": sorted(list(x) for x in chunks.subject_twins(s["all_rows"])),
             "scanned": [r["e"] for r in s["all_rows"]],
             "mail_folders": s["mail_folders"],
         }
@@ -861,7 +865,7 @@ class Runner:
                 valid = (
                     remote.exists()
                     and remote.stat().st_size == o["size"]
-                    and transfer.sha256_file(remote) == o["sha256"]
+                    and transfer.sha256_nas(remote) == o["sha256"]
                 )
             except OSError as ex:
                 raise StepError("NETWORK", str(ex), transient=True, details=transfer.read_error_details(ex)) from ex
@@ -890,7 +894,7 @@ class Runner:
                 valid = (
                     remote.exists()
                     and remote.stat().st_size == o["size"]
-                    and transfer.sha256_file(remote) == o["sha256"]
+                    and transfer.sha256_nas(remote) == o["sha256"]
                 )
             except OSError as ex:
                 raise StepError("NETWORK", str(ex), transient=True, details=transfer.read_error_details(ex)) from ex

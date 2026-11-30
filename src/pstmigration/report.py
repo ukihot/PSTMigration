@@ -129,7 +129,8 @@ def _files(p: dict) -> list[tuple[str, dict, int | None]]:
 
 
 def _write_csv(path: Path, header: list[str], rows: list[list]) -> None:
-    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+    # 孤立サロゲートを含むフォルダー名・件名が混じっても、集計全体を止めない
+    with open(path, "w", newline="", encoding="utf-8-sig", errors="backslashreplace") as f:
         w = csv.writer(f)
         w.writerow(header)
         w.writerows(rows)
@@ -137,14 +138,21 @@ def _write_csv(path: Path, header: list[str], rows: list[list]) -> None:
 
 def aggregate(root: Path) -> Path:
     """全 status.json を集約して _admin\\ に台帳と後続作業用CSVを出す（設計書 §11.3、§11.4）。"""
-    statuses = [(p, json.loads(p.read_text(encoding="utf-8"))) for p in sorted(root.glob("users/*/*/status.json"))]
+    statuses, errors = [], []
+    for p in sorted(root.glob("users/*/*/status.json")):
+        try:
+            statuses.append((p, json.loads(p.read_text(encoding="utf-8"))))
+        except (OSError, ValueError) as ex:  # 1台分が壊れていても、ほかのPCの集計は出す
+            log.error("status.json を読めないため、このPCを除いて集計します: %s: %s", p, ex)
+            source = p.relative_to(root).as_posix()
+            errors.append({"source_status": source, "error": {"code": "STATUS_UNREADABLE", "message": str(ex)}})
     identities = Counter(
         (s["computer"].casefold(), ntpath.normcase(ntpath.normpath(p["source_path"])))
         for _, s in statuses
         for p in s["psts"]
     )
 
-    ledger, uploaded, recollect, errors = [], [], [], []
+    ledger, uploaded, recollect = [], [], []
     for source, s in statuses:
         mailbox = s.get("mailbox") or ""
         source_status = source.relative_to(root).as_posix()
