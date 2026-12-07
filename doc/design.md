@@ -1117,7 +1117,7 @@ v1.2.3より前のエラー詳細はCSVからは復元できないが、既存�
 11/12 時点の status.json では、連絡先バックアップが約30台で `OUTLOOK_COM (-2147467259)` だったが、CSV に出ておらず、原因を絞る情報も無かった。PCに行かずに原因を調べられるよう、次を追加した。
 
 - `status.json` の `env`：ツールのビット数、Outlook のビット数・版、Windows の版、作業ドライブの空き、作業フォルダーの容量、NAS 接続の可否、MAPI の失敗理由。`--aggregate` で `_admin\pcs.csv`（1行＝1 status.json）に、連絡先バックアップと実行時エラーと合わせて出す。
-- 実行ログ：直近20回分の JSONL を `users\<所有者>\<PC>\logs\` に置く（同名・同サイズは送らない）。件名は `log_subject = false` なら含まれない。
+- 実行ログ：今回の実行の JSONL 1つだけを `users\<所有者>\<PC>\logs\` に置き、コピーできてから以前の分を消す（1.2.8 までは直近20回分）。名前順の最後ではなく自プロセスのログを選ぶ（32ビット版に任せた側のログと同じ秒に始まると、名前順では決まらない）。それより前の分は PC 側に30日残る。件名は `log_subject = false` なら含まれない。
 - `PST_LOCKED`：Restart Manager（`RmGetList`）で掴んでいるプロセス名と PID をメッセージとログに付ける。
 - 転送の `NETWORK` / `ACCESS_DENIED`：`details` に段階（prepare / write / verify / rename）、再開位置、送信バイト、全体サイズ、経過秒、winerror、対象ファイル。`HASH_MISMATCH` には NAS 側のサイズと再開位置。転送成功時は所要秒と実効 Mbps をログに出す。
 - `LIVE_SPLIT_UNAVAILABLE`：Outlook とツールのビット数、MAPI の例外をメッセージに含める。

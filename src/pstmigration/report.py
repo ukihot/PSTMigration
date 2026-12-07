@@ -6,6 +6,7 @@ import csv
 import json
 import logging
 import ntpath
+import os
 import shutil
 from collections import Counter
 from pathlib import Path, PureWindowsPath
@@ -75,11 +76,8 @@ def build(entry: dict, status: str, data: dict, user: str, computer: str, folder
     }
 
 
-LOGS_TO_PUBLISH = 20  # 直近の実行ログ（JSONL）をこの数だけ NAS に置く
-
-
 def publish_status(server_root: Path, data: dict, user: str, computer: str, log_dir: Path | None = None) -> None:
-    """このPC・ユーザーの状態と直近の実行ログをサーバへ（失敗しても処理は続ける）。
+    """このPC・ユーザーの状態と今回の実行ログをサーバへ（失敗しても処理は続ける）。
 
     ログは PC に行かずに原因を調べるため（設計書 §18.5）。件名は log_subject=false なら含まれない。
     """
@@ -105,11 +103,15 @@ def publish_status(server_root: Path, data: dict, user: str, computer: str, log_
     if log_dir is None:
         return
     try:
+        # 名前順の最後ではなく自プロセスのログ。32ビット版に任せた側のログと同じ秒だと、PID の文字列順になるため
+        mine = sorted(log_dir.glob(f"run-*-{os.getpid()}.jsonl"))
+        if not mine:
+            return
         (dest / "logs").mkdir(exist_ok=True)
-        for f in sorted(log_dir.glob("run-*.jsonl"))[-LOGS_TO_PUBLISH:]:
-            remote = dest / "logs" / f.name
-            if not remote.exists() or remote.stat().st_size != f.stat().st_size:
-                shutil.copyfile(f, remote)
+        shutil.copyfile(mine[-1], dest / "logs" / mine[-1].name)
+        for old in (dest / "logs").glob("run-*.jsonl"):  # コピーできてから、以前の分を消す
+            if old.name != mine[-1].name:
+                old.unlink(missing_ok=True)
     except OSError as e:
         log.warning("ログをサーバへ出力できません: %s", e)
 

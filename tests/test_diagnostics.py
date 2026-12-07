@@ -83,11 +83,19 @@ def test_transfer_network_error_records_stage_and_progress(tmp_path, monkeypatch
     assert (d["stage"], d["sent"], d["size"], d["offset"]) == ("verify", 3000, 3000, 0)
 
 
-def test_status_carries_env_and_recent_logs_and_aggregate_lists_pcs(tmp_path):
+def test_status_carries_env_and_own_log_only_and_aggregate_lists_pcs(tmp_path, monkeypatch):
     logs = tmp_path / "logs"
     logs.mkdir()
-    for i in range(report.LOGS_TO_PUBLISH + 2):
-        (logs / f"run-202611{i:02d}-000000-1.jsonl").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(report.os, "getpid", lambda: 12584)
+    # 過去の実行（PID の再利用を含む）と、同じ秒に始まった別プロセス。名前順では 2104 が最後になる
+    mine = "run-20261201-133225-12584.jsonl"
+    for name in (
+        "run-20261120-000000-12584.jsonl",
+        "run-20261130-000000-1.jsonl",
+        mine,
+        "run-20261201-133225-2104.jsonl",
+    ):
+        (logs / name).write_text(name, encoding="utf-8")
     data = {
         "mailbox": "a@x.jp",
         "env": {"tool_bits": 32, "outlook_bitness": "x86", "free_gb": 4.7, "mapi_error": None},
@@ -95,11 +103,19 @@ def test_status_carries_env_and_recent_logs_and_aggregate_lists_pcs(tmp_path):
         "psts": {},
     }
     nas = tmp_path / "nas"
+    remote = nas / "users" / "a@x.jp" / "PC1" / "logs"
+    remote.mkdir(parents=True)
+    for name in ("run-20261101-000000-9.jsonl", "run-20261102-000000-9.jsonl"):  # 1.2.8 までに置いた分
+        (remote / name).write_text("{}", encoding="utf-8")
+    with monkeypatch.context() as m:  # コピーに失敗したら（NAS の満杯など）、以前の分を消さない
+        m.setattr(report.shutil, "copyfile", lambda *a: (_ for _ in ()).throw(OSError(22, "Invalid argument")))
+        report.publish_status(nas, data, "a", "PC1", logs)
+    assert len(list(remote.iterdir())) == 2
     report.publish_status(nas, data, "a", "PC1", logs)
     st = json.loads((nas / "users" / "a@x.jp" / "PC1" / "status.json").read_text(encoding="utf-8"))
     assert st["env"]["outlook_bitness"] == "x86"
-    published = sorted(p.name for p in (nas / "users" / "a@x.jp" / "PC1" / "logs").iterdir())
-    assert published == sorted(p.name for p in logs.iterdir())[-report.LOGS_TO_PUBLISH :]
+    assert [(p.name, p.read_text(encoding="utf-8")) for p in remote.iterdir()] == [(mine, mine)]
+    assert len(list(logs.iterdir())) == 4  # PC 側のログは消さない（30日で自動削除）
     out = report.aggregate(nas)
     with open(out / "pcs.csv", encoding="utf-8-sig") as f:
         row = next(csv.DictReader(f))
