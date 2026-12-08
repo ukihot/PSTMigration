@@ -595,3 +595,64 @@ def test_code_defaults_contain_no_credentials():
     """NAS の資格情報は config.json で渡す。コードの既定値は空。"""
     c = config.Config()
     assert c.server_user == "" and c.server_password == ""
+
+
+# ---- §23 1人のフォルダーには今の版だけ ---------------------------------------------------
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_retaken_snapshot_retires_the_previous_upload_folder(tmp_path, listed):
+    """取り直すと新しいフォルダーへ送る。前のフォルダーは新しい世代の完了後に消す（TYCO230 に2021年版が残った）。"""
+    from pstmigration import pipeline
+    from pstmigration.state import State
+
+    src = tmp_path / "a.pst"
+    src.write_bytes(b"x" * 100)
+    old = r"users\a@x.jp\PC1\a_k_20261017002401"
+    e = new_entry("k", str(src), False) | {"remote_dir": old, "status": "PENDING"}
+    if listed:
+        e["stale_remote_dirs"] = [old]  # 既に一覧にあれば重ねない
+    write_json(tmp_path / "state.json", {"psts": {"k": e}})
+    cfg = config.Config(disk_reserve_gb=0, work_dir=str(tmp_path / "work"))
+    pipeline.run_snapshot(cfg, tmp_path)
+    e = State(tmp_path / "state.json").psts["k"]
+    assert e["remote_dir"] != old and e["stale_remote_dirs"] == [old]
+
+
+def test_previous_generation_folder_is_deleted_without_waiting_for_the_new_one(tmp_path):
+    from pstmigration import pipeline
+
+    nas = tmp_path / "nas"
+    old = nas / "users" / "a@x.jp" / "PC1" / "old_gen"
+    old.mkdir(parents=True)
+    (old / "new_mail_from_20210101_PC1.pst").write_bytes(b"old")
+    r = pipeline.Runner(config.Config(server_root=str(nas), work_dir=str(tmp_path / "work")), tmp_path)
+    e = new_entry("k", "C:\\a.pst", False) | {"stale_remote_dirs": [r"users\a@x.jp\PC1\old_gen"]}
+    r._purge_stale(e)  # NAS には1世代だけ（容量）。元PSTは PC に残っている
+    assert not old.exists() and e["stale_remote_dirs"] == []
+
+
+def test_aggregate_lists_folders_and_duplicate_sources_that_could_be_restored_by_mistake(tmp_path):
+    def unit(key, pc_dir, path="C:\\a.pst", **kw):
+        return {"key": key, "source_path": path, "status": "COMPLETED", "remote_dir": pc_dir} | kw
+
+    nas = tmp_path
+    for d in ("users/a@x.jp/PC1/cur", "users/a@x.jp/PC1/old", "users/a@x.jp/PC1/stale", "users/a@x.jp/PC2/dup"):
+        (nas / d).mkdir(parents=True)
+    (nas / "users/a@x.jp/PC1/logs").mkdir()
+    base = {"mailbox": "a@x.jp", "user": "a", "tool_version": "1.2.9", "updated_at": "2026-12-08T10:00:00+09:00"}
+    stale = {"stale_remote_dirs": [r"users\a@x.jp\PC1\stale"]}
+    write_json(
+        nas / "users/a@x.jp/PC1/status.json",
+        base | {"computer": "PC1", "psts": [unit("k1", r"users\a@x.jp\PC1\cur", **stale)]},
+    )
+    write_json(
+        nas / "users/a@x.jp/PC2/status.json",
+        base | {"computer": "PC2", "psts": [unit("k2", r"users\a@x.jp\PC2\dup", path="D:\\A.PST")]},
+    )
+    with open(report.aggregate(nas) / "cleanup_candidates.csv", encoding="utf-8-sig") as f:
+        rows = {(r["kind"], r["path"]) for r in csv.DictReader(f)}
+    assert rows == {
+        ("ORPHAN_DIR", r"users\a@x.jp\PC1\old"),
+        ("DUPLICATE_SOURCE", r"users\a@x.jp\PC1\cur | users\a@x.jp\PC2\dup"),
+    }

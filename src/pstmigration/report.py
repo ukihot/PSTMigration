@@ -130,6 +130,42 @@ def _files(p: dict) -> list[tuple[str, dict, int | None]]:
     return [(k, o[k], c.get("old") if k == "old_7z" else None) for k in ("new_pst", "old_7z") if k in o]
 
 
+def cleanup_candidates(root: Path, statuses: list[tuple[Path, dict]]) -> list[list]:
+    """復元のときに取り違えうるもの（§23）。消すかどうかは管理者が決める。
+
+    ORPHAN_DIR：どの status.json からも参照されていない収集フォルダー（取り直す前の世代・途中で止まった転送）。
+      新しい世代の完了後に消す一覧（stale_remote_dirs）にあるものは、ツールが消すので出さない。
+    DUPLICATE_SOURCE：同じ人の同じ名前の元PSTを、別のPCでも回収した（PCの入れ替え・プロファイルのコピー）。
+    """
+    used, stale, seen, rows = set(), set(), {}, []
+    for _, s in statuses:
+        mailbox = s.get("mailbox") or s.get("user") or ""
+        for p in s.get("psts") or []:
+            if p.get("remote_dir") and p.get("status") != "SKIPPED":  # 除外したPSTのフォルダーは消す候補
+                used.add(PureWindowsPath(p["remote_dir"]).as_posix().casefold())
+            stale.update(PureWindowsPath(d).as_posix().casefold() for d in p.get("stale_remote_dirs") or [])
+            if not p.get("remote_dir") or p.get("status") == "SKIPPED":
+                continue
+            name = ntpath.basename(p.get("source_path") or "").casefold()
+            other = seen.setdefault((mailbox.casefold(), name), (s.get("computer"), p))
+            if other[0] != s.get("computer"):
+                a, b = other[1], p
+                rows.append(
+                    [
+                        "DUPLICATE_SOURCE",
+                        mailbox,
+                        f"{PureWindowsPath(a['remote_dir'])} | {PureWindowsPath(b['remote_dir'])}",
+                        f"{other[0]}（{a.get('status')}・{a.get('source_size')}B）と "
+                        f"{s.get('computer')}（{b.get('status')}・{b.get('source_size')}B）。中身を確かめて片方だけ残す",
+                    ]
+                )
+    for d in sorted(root.glob("users/*/*/*")):
+        rel = d.relative_to(root).as_posix()
+        if d.is_dir() and d.name != "logs" and rel.casefold() not in used | stale:
+            rows.append(["ORPHAN_DIR", d.parts[-3], str(PureWindowsPath(rel)), "どの状態からも参照されていない"])
+    return rows
+
+
 def _write_csv(path: Path, header: list[str], rows: list[list]) -> None:
     # 孤立サロゲートを含むフォルダー名・件名が混じっても、集計全体を止めない
     with open(path, "w", newline="", encoding="utf-8-sig", errors="backslashreplace") as f:
@@ -260,6 +296,11 @@ def aggregate(root: Path) -> Path:
 
     out = root / "_admin"
     out.mkdir(exist_ok=True)
+    _write_csv(
+        out / "cleanup_candidates.csv",  # 1人のフォルダーに今の版だけを残すため（§23）
+        ["kind", "mailbox", "path", "reason"],
+        cleanup_candidates(root, statuses),
+    )
     _write_csv(
         out / "ledger.csv",
         [

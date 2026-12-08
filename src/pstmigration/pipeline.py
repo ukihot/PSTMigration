@@ -109,11 +109,21 @@ def _restart(entry: dict, work: Path) -> None:
     )
 
 
+def _retire_remote_dir(entry: dict) -> None:
+    """今の転送先を「消す」一覧に移す。次のログオン時の実行の最初に消す（_purge_stale）。
+
+    NAS には1世代だけ置く。古い世代は容量を使い、復元のときに取り違えるもとになる。元PSTは PC に残っている（§23）。
+    """
+    d = entry.get("remote_dir")
+    if d and d not in (stale := entry.setdefault("stale_remote_dirs", [])):
+        stale.append(d)
+    entry["remote_dir"] = None
+
+
 def _new_live_generation(entry: dict) -> None:
-    """ライブ分割を新しい世代でやり直す。前世代の NAS 上の束は、新世代の転送が済んでから消す（_purge_stale）。"""
-    if entry.get("remote_dir"):
-        entry.setdefault("stale_remote_dirs", []).append(entry["remote_dir"])
-    entry.update(remote_dir=None, chunks=[], checkpoint=None, generation=entry.get("generation", 1) + 1)
+    """ライブ分割を新しい世代でやり直す。前世代の NAS 上の束は、次のログオン時の実行の最初に消す（_purge_stale）。"""
+    _retire_remote_dir(entry)
+    entry.update(chunks=[], checkpoint=None, generation=entry.get("generation", 1) + 1)
 
 
 def locked_error(path: Path, msg: str, *, details: dict | None = None) -> StepError:
@@ -248,6 +258,7 @@ def run_snapshot(cfg: Config, home: Path) -> None:
             copy_snapshot(src, work / SNAPSHOT)
             budget -= size
             stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+            _retire_remote_dir(e)  # 取り直し（再収集・成果物の書き換え・件数不一致など）の前の世代（§23）
             e.update(
                 status="PENDING",
                 snapshot_at=now_iso(),
@@ -436,7 +447,8 @@ class Runner:
         self.st.save()
 
         if ready:
-            if apply_resets(self.st.psts, self.cfg.server_path / "_admin" / "reset.json", _computer()):
+            admin = self.cfg.server_path / "_admin" / "reset.json"
+            if apply_skips(self.st.psts, admin, _computer()) + apply_resets(self.st.psts, admin, _computer()):
                 self.st.save()
             purge_orphan_work(self.cfg.work_path, self.st.psts)
             if self.cfg.work_path.is_dir():
@@ -444,6 +456,7 @@ class Runner:
             for e in list(self.st.psts.values()):
                 if self.ol_lost:
                     break
+                self._purge_stale(e)  # 前の世代は新しい世代を待たずに消す（1世代だけ。§23）
                 self._process_entry(e)
                 self.st.save()
 
@@ -496,10 +509,8 @@ class Runner:
             same = datetime.fromisoformat(e.get("cutoff") or LEGACY_CUTOFF) == self.cfg.cutoff_local
             if started and not same:
                 log.info("PST %s: cutoff が %s に変わったため作り直します", e["key"], self.cfg.cutoff)
-                if e.get("remote_dir"):
-                    e.setdefault("stale_remote_dirs", []).append(e["remote_dir"])
+                _retire_remote_dir(e)
                 _restart(e, self.cfg.work_path / e["key"])
-                e["remote_dir"] = None
             e["cutoff"] = self.cfg.cutoff
 
     def _purge_stale(self, e: dict) -> None:
@@ -509,10 +520,10 @@ class Runner:
             except FileNotFoundError:
                 pass
             except OSError as ex:
-                log.warning("PST %s: 旧 cutoff のフォルダーを消せません（手で削除）: %s", e["key"], ex)
+                log.warning("PST %s: 前の世代のフォルダーを消せません（手で削除）: %s", e["key"], ex)
                 warn(e, "STALE_REMOTE_LEFT")
                 continue
-            log.info("PST %s: 旧 cutoff のフォルダーを削除: %s", e["key"], d)
+            log.info("PST %s: 前の世代のフォルダーを削除: %s", e["key"], d)
             e["stale_remote_dirs"].remove(d)
 
     def _process_entry(self, e: dict) -> None:
@@ -854,8 +865,7 @@ class Runner:
                     # 元PSTは手元に残っている。成果物だけが（封印前の版で Windows Search 等に）書き換えられたので、
                     # 次のログオフでスナップショットから取り直す。途中まで送った NAS のフォルダーは後で消す（§19）
                     log.warning("PST %s: ローカル成果物が記録と違うため取り直します: %s", e["key"], local)
-                    if e.get("remote_dir"):
-                        e.setdefault("stale_remote_dirs", []).append(e["remote_dir"])
+                    _retire_remote_dir(e)
                     _reset_to_snapshot(e, work, "ARTIFACT_CHANGED")
                     raise ArtifactChanged
                 continue
@@ -1099,7 +1109,7 @@ class Runner:
         except OSError as ex:
             raise StepError("NETWORK", str(ex), transient=True) from ex
         e["status"] = status
-        self._purge_stale(e)  # 新世代が NAS に揃ったので、旧 cutoff の分を消す
+        self._purge_stale(e)  # 消し残し（使用中だった等）があれば、もう一度
         if status == "COMPLETED":
             e["last_error"] = None  # 途中で再試行した名残を台帳に残さない
         e["finished_at"] = rep["finished_at"]
@@ -1132,7 +1142,7 @@ def _reset_entry(e: dict) -> None:
 
 
 def purge_orphan_work(work_root: Path, psts: dict) -> None:
-    """完了済み・台帳に無いPSTの作業フォルダーを消す（空き不足の PC で残骸が場所を取らないように。§18.6）。
+    """完了済み・除外・台帳に無いPSTの作業フォルダーを消す（空き不足の PC で残骸が場所を取らないように。§18.6）。
 
     FAILED・処理中のものは reset 後の再開に使うので残す。
     """
@@ -1140,9 +1150,40 @@ def purge_orphan_work(work_root: Path, psts: dict) -> None:
         return
     for d in work_root.iterdir():
         e = psts.get(d.name)
-        if d.is_dir() and d.name != CONTACTS_DIR and (e is None or e["status"] == "COMPLETED"):
+        if d.is_dir() and d.name != CONTACTS_DIR and (e is None or e["status"] in ("COMPLETED", "SKIPPED")):
             log.info("残っていた作業フォルダーを消します: %s", d)
             transfer.rmtree(d)
+
+
+def _admin_keys(path: Path, field: str, computer: str) -> tuple[dict, set[str]] | None:
+    """管理者が NAS に置く reset.json の field（["PC名/pst_key", ...]）のうち、このPCの分。読めなければ None。"""
+    try:
+        req = json.loads(path.read_text(encoding="utf-8-sig"))
+        items = req.get(field) or []
+        if isinstance(items, str) or not isinstance(items, list):
+            raise TypeError(f"{field} はリストで書きます")
+        return req, {k for c, _, k in (t.partition("/") for t in items) if c.upper() == computer.upper() and k}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
+        log.warning("reset.json を読めません: %s", ex)
+        return None
+
+
+def apply_skips(psts: dict, path: Path, computer: str) -> list[str]:
+    """reset.json の "skip" に書かれたこのPCのPSTを除外（SKIPPED）にし、以後処理しない（設計書 §23）。
+
+    同じPSTを別のPCでも回収したときに、残さない側を止めるため。完了済みは変えない（NAS の扱いは管理者が決める）。
+    """
+    got = _admin_keys(path, "skip", computer)
+    done = []
+    for key in sorted(got[1] if got else ()):
+        e = psts.get(key)
+        if e and e["status"] not in ("SKIPPED", "COMPLETED"):
+            e.update(status="SKIPPED", skip_reason="ADMIN")
+            done.append(key)
+            log.info("PST %s: reset.json の skip により除外しました", key)
+    return done
 
 
 def apply_resets(psts: dict, path: Path, computer: str) -> list[str]:

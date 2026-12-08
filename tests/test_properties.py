@@ -377,7 +377,8 @@ _targets = st.lists(st.sampled_from(["PC1/k1", "pc1/k2", "PC2/k1", "PC1/none", "
 
 @settings(max_examples=500, deadline=None)
 @given(
-    req=st.fixed_dictionaries({}, optional={"before": _stamp, "targets": _targets | _json}) | _json,
+    req=st.fixed_dictionaries({}, optional={"before": _stamp, "targets": _targets | _json, "skip": _targets | _json})
+    | _json,
     bom=st.booleans(),
     cut=st.integers(0, 12),
 )
@@ -398,11 +399,16 @@ def test_reset_json_never_stops_the_run_and_resets_only_listed_old_failures(req,
     with workdir() as d:
         (d / "reset.json").write_text(text, encoding="utf-8-sig" if bom else "utf-8")
         done = pipeline.apply_resets(psts, d / "reset.json", "PC1")
-    event(f"戻した={done}")
+        skipped = pipeline.apply_skips(psts, d / "reset.json", "PC1")
+    event(f"戻した={done} 除外={skipped}")
+    if skipped:
+        assert cut == 0 and all(f"PC1/{k}" in req["skip"] or f"pc1/{k}" in req["skip"] for k in skipped)
+        assert "k4" not in skipped  # 完了済みは変えない
     if done:
         assert done == ["k1"] and cut == 0 and "PC1/k1" in req["targets"]
     changed = {k for k, e in psts.items() if e["status"] == "PENDING"}
-    assert changed == set(done)
+    assert changed == set(done) - set(skipped)
+    assert {k for k, e in psts.items() if e["status"] == "SKIPPED"} == set(skipped)
 
 
 _version = st.sampled_from(["1.0.1", "1.1.2", "1.2.3", "1.2.8"])

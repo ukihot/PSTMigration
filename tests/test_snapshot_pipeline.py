@@ -335,3 +335,24 @@ def test_resumed_split_keeps_outputs(fresh_split):
     write_json(work / pipeline.SCAN, ol.scan(None, None)[0])
     assert r._split(e, work)
     assert ol.opened[r.names.new_pst] == (False, True)
+
+
+def test_skip_in_reset_json_stops_only_this_pcs_listed_psts_and_cleans_their_work(archived, tmp_path):
+    """同じPSTを別のPCでも回収したとき、残さない側を止める（TYCO188・TYCO213 は再試行待ちで、また送り直す）。§23"""
+    from pstmigration import pipeline
+    from pstmigration.state import new_entry
+
+    req = tmp_path / "reset.json"
+    write_json(req, {"skip": ["pc1/k1", "PC1/k2", "PC1/k3", "PC2/k4"]})
+    psts = {
+        k: new_entry(k, "p", False) | {"status": s}
+        for k, s in (("k1", "RETRY_PENDING"), ("k2", "COMPLETED"), ("k3", "FAILED"), ("k4", "PENDING"))
+    }
+    assert pipeline.apply_skips(psts, req, "PC1") == ["k1", "k3"]
+    assert [psts[k]["status"] for k in ("k1", "k2", "k3", "k4")] == ["SKIPPED", "COMPLETED", "SKIPPED", "PENDING"]
+    assert pipeline.apply_skips(psts, req, "PC1") == []  # 繰り返し置いても同じ
+    assert pipeline.apply_resets(psts, req, "PC1") == []  # skip だけのファイルでも reset は何もしない
+    work = tmp_path / "work"
+    (work / "k1").mkdir(parents=True)
+    pipeline.purge_orphan_work(work, psts)
+    assert not (work / "k1").exists()
